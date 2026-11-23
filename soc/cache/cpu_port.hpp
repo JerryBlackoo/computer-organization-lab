@@ -25,8 +25,8 @@ public:
     }
 
     explicit CpuPort(devices::common::DmaBus& bus, Config config = default_config(), bool enabled = true,
-                     unsigned hit_cycles = 1)
-        : bus_(bus), enabled_(enabled), hit_cycles_(hit_cycles), cache_(
+                     unsigned hit_cycles = 1, devices::common::Master bus_master = 0)
+        : bus_(bus), bus_master_(bus_master), enabled_(enabled), hit_cycles_(hit_cycles), cache_(
             [this](Address address, std::size_t size) {
                 if (!request_ || request_->kind != Kind::Fill || address != request_->block || fill_.size() != size)
                     throw std::logic_error("cache fill has no acknowledged bus response");
@@ -46,18 +46,22 @@ public:
 
     Tag submit(devices::common::Master master, Operation operation, std::uint64_t address,
                std::size_t count, Bytes data = {}) override {
+        using interconnect::fabric::is_atomic;
+        using interconnect::fabric::is_read;
+        using interconnect::fabric::is_write;
         if (master != 0) throw std::invalid_argument("CPU cache port accepts master 0 only");
         if (request_ || result_ || hit_) throw std::length_error("CPU cache port busy");
         if (next_tag_ == std::numeric_limits<Tag>::max()) throw std::overflow_error("CPU cache tags exhausted");
-        if ((operation != Operation::Read && operation != Operation::Write) || !count || count > 1024 ||
-            (operation == Operation::Write ? data.size() != count : !data.empty()))
+        if ((!is_read(operation) && !is_write(operation)) || !count || count > 1024 ||
+            (is_read(operation) ? !data.empty() : data.size() != count))
             throw std::invalid_argument("invalid CPU data transaction");
 
         const bool scalar = address <= UINT32_MAX && (count == 1 || count == 2 || count == 4) && address % count == 0;
         const auto physical = static_cast<Address>(address);
         const auto block = cache_.address_decoder().decode(physical).block_address;
-        // 只缓存完整落在同一 RAM 窗口内的行；MMIO、未映射地址和窗口边缘走原总线。
-        const bool cached = enabled_ && scalar && address - block + count <= cache_.config().line_bytes &&
+        // LR/SC bypass the cache so the RAM data beat also owns the reservation update.
+        const bool cached = !is_atomic(operation) && enabled_ && scalar &&
+            address - block + count <= cache_.config().line_bytes &&
             bus_.is_memory(block, cache_.config().line_bytes);
         if (cached && operation == Operation::Read && cache_.contains(physical, count)) {
             if (hit_cycles_ == 1)
@@ -78,7 +82,7 @@ public:
             next.forwarded_valid.resize(cache_.config().line_bytes);
         } else if (next.kind == Kind::Store) next.forwarded = next.data;
         // 若总线队列已满，submit 原样失败；不留下半接收请求，CPU 可在下一拍重试。
-        next.downstream = bus_.submit(0, operation, next.kind == Kind::Fill ? block : address,
+        next.downstream = bus_.submit(bus_master_, operation, next.kind == Kind::Fill ? block : address,
             next.kind == Kind::Fill ? cache_.config().line_bytes : count, next.data);
         request_ = std::move(next);
         if (!cached) ++statistics_.bypasses;
@@ -92,6 +96,10 @@ public:
         result_.reset();
         return result;
     }
+    void clear_reservation(devices::common::Master master) override {
+        if (master != 0) throw std::invalid_argument("CPU cache port accepts master 0 only");
+        bus_.clear_reservation(bus_master_);
+    }
 
     // 总线先 tick，本控制器再消费响应。不会递归运行总线或 CPU。
     void tick() {
@@ -103,6 +111,7 @@ public:
         if (!request_ || !bus_.ready(request_->downstream)) return;
         auto response = bus_.take(request_->downstream);
         response.tag = request_->tag;
+        response.master = 0;
         if (request_->kind != Kind::Bypass) {
             const auto expected = request_->kind == Kind::Fill ? cache_.config().line_bytes : request_->count;
             if (response.status == Status::Success && (response.transferred_bytes != expected ||
@@ -183,6 +192,7 @@ private:
         return config;
     }
     devices::common::DmaBus& bus_;
+    devices::common::Master bus_master_;
     bool enabled_;
     unsigned hit_cycles_;
     Cache cache_;

@@ -1,6 +1,7 @@
 #include "../simulation/systemc/platform.hpp"
 #include "../examples/guest/io_driver.hpp"
 #include "elf_fixture.hpp"
+#include "rv32_test_support.hpp"
 #include <iostream>
 #include <set>
 
@@ -202,6 +203,16 @@ int sc_main(int argc, char** argv) {
             a.label("done"); a.label("wait"); a.lw(6, 3, 0); a.sw(6, 0, 0x60); a.beq(0, 0, "wait");
             image = a.finish().relocated(0x8000);
         }
+        if (scenario == "lrsc") {
+            examples::guest::Assembler a;
+            a.li(1, 0x7000); a.li(2, 42); a.lw(8, 1, 0);
+            a.emit(rv32_test::lr_w(3, 1)); a.emit(rv32_test::sc_w(4, 1, 2, 1));
+            a.emit(rv32_test::lr_w(5, 1)); a.emit(rv32_test::sc_w(6, 1, 2, 1));
+            a.lw(7, 1, 0); a.emit(rv32_test::lr_w(9, 1));
+            a.label("done"); a.beq(0, 0, "done");
+            image = a.finish().relocated(0x8000);
+            image.constants.push_back({0x7000, 7});
+        }
         if (scenario == "subword") {
             examples::guest::Assembler a;
             a.li(1, 0x7000); a.li(12, 0x12345678);
@@ -390,6 +401,19 @@ int sc_main(int argc, char** argv) {
                 common::load32(machine.memory().read(0x7100, 4)) == 0x12345678 &&
                 machine.cpu().bus_waits() && !machine.cpu().interrupts().exceptions(),
                 "fenced data/doorbell/DMA ordering differed");
+        } else if (scenario == "lrsc") {
+            const auto& monitor = machine.memory().reservations();
+            until(machine, [&] { return monitor.armed(0); });
+            machine.memory().write(0x7004, {0x5a});
+            until(machine, [&] { return machine.cpu().pc() == image.done_pc; });
+            const auto& regs = machine.cpu().registers();
+            require(regs.read(8) == 7 && regs.read(3) == 7 && regs.read(4) == 1 && regs.read(5) == 7 &&
+                regs.read(6) == 0 && regs.read(7) == 42 && regs.read(9) == 42 && monitor.armed(0) &&
+                !machine.cpu().interrupts().exceptions() && machine.data_cache().cache().statistics().read_hits,
+                "LR/SC did not preserve the reservation and write status over TLM or snoop the cached word");
+            machine.reset();
+            require(!monitor.armed(0) && common::load32(machine.memory().inspect(0x7000, 4)) == 42,
+                "reset failed to discard the reservation while preserving RAM");
         } else if (scenario == "subword") {
             until(machine, [&] { return common::load32(machine.memory().read(0x60, 4)) == 0x567878ff; });
             require(machine.cpu().registers().read(3) == 0xffffffff && machine.cpu().registers().read(4) == 255 &&

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../../dimm/dimm.hpp"
+#include "../reservation/reservation_set.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -146,6 +147,7 @@ public:
         }
         ++statistics_.write_requests;
         statistics_.bytes_written += data.size();
+        reservations_.observe_write(address, data.size());
         if (write_observer_) write_observer_(address, data);
     }
 
@@ -161,6 +163,8 @@ public:
         return [this](Address address, const Bytes& data) { write(address, data); };
     }
     const Statistics& statistics() const { return statistics_; }
+    ReservationSet& reservations() { return reservations_; }
+    const ReservationSet& reservations() const { return reservations_; }
 
 private:
     struct Mapping { Address base; std::size_t size; dimm::DIMM* module; };
@@ -176,6 +180,7 @@ private:
 
     std::vector<Mapping> mappings_;
     Statistics statistics_;
+    ReservationSet reservations_;
     std::function<void(Address, const Bytes&)> write_observer_;
 };
 

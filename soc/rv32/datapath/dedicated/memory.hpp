@@ -1,6 +1,7 @@
 #pragma once
 
 #include "memory_access.hpp"
+#include "../../../controller/reservation/reservation_set.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,12 +47,26 @@ public:
         const auto mask = memory_mask(bytes) << shift;
         auto& word = words_[address / 4];
         word = (word & ~mask) | ((value << shift) & mask);
+        reservations_.observe_write(address, bytes);
     }
+    std::uint32_t load_reserved(std::uint32_t address) {
+        const auto value = read(address);
+        reservations_.reserve(0, address);
+        return value;
+    }
+    bool store_conditional(std::uint32_t address, std::uint32_t value) {
+        validate(address);
+        if (!reservations_.commit(0, address)) return false;
+        write(address, value);
+        return true;
+    }
+    void clear_reservation() { reservations_.clear(0); }
 private:
     static std::size_t checked_size(std::size_t words) {
         if (words > 0x40000000ull) throw std::length_error("data memory exceeds 32-bit addresses");
         return words;
     }
     std::vector<std::uint32_t> words_;
+    controller::ReservationSet reservations_;
 };
 }

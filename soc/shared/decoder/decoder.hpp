@@ -129,6 +129,13 @@ public:
             instruction.immediate = sign_extend(((word >> 25) << 5) | ((word >> 7) & 31u), 12);
             return instruction;
         }
+        if (instruction.opcode == 0x2f && instruction.funct3 == 2) {
+            const auto funct5 = word >> 27; // aq/rl are accepted in bits 26:25.
+            if (funct5 == 2 && instruction.rs2 == 0) instruction.operation = Operation::LrW;
+            else if (funct5 == 3) instruction.operation = Operation::ScW;
+            else throw std::invalid_argument("unsupported RV32 atomic instruction");
+            return instruction;
+        }
         if (instruction.opcode == 0x63) {
             switch (instruction.funct3) {
             case 0: instruction.operation = Operation::Beq; break;

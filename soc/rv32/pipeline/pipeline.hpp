@@ -26,7 +26,7 @@ struct Latch {
     std::uint32_t a = 0, b = 0, value = 0, address = 0;
     std::exception_ptr fault;
     std::optional<devices::common::Tag> request;
-    // Once submitted, a bus transaction (including an MMIO read) cannot be squashed.
+    // Once issued, a bus transaction or local LR/SC cannot be squashed.
     bool external_effect = false;
 };
 
@@ -71,8 +71,10 @@ public:
             if (old[n]->valid) trace.pc[n + 1] = old[n]->pc;
 
         // An older synchronous fault wins over a younger memory request or IRQ.
-        if (mem_wb_.valid && mem_wb_.fault)
+        if (mem_wb_.valid && mem_wb_.fault) {
+            clear_reservation(memory, bus);
             return fault_cycle(mem_wb_.fault, state, interrupts, std::move(trace), handling);
+        }
 
         if (interrupts.requested()) {
             if (ex_mem_.request || (mem_wb_.valid && mem_wb_.external_effect)) {
@@ -80,6 +82,7 @@ public:
             } else {
                 auto next_interrupts = interrupts;
                 const auto target = next_interrupts.enter(state.pc);
+                clear_reservation(memory, bus);
                 trace.flushed = occupied();
                 reset_frontend(target);
                 state.pc = target;
@@ -93,7 +96,10 @@ public:
 
         if (mem_wb_.valid) {
             try { trace.retirement = retire(mem_wb_, state, memory, interrupts); }
-            catch (...) { return fault_cycle(std::current_exception(), state, interrupts, std::move(trace), handling); }
+            catch (...) {
+                clear_reservation(memory, bus);
+                return fault_cycle(std::current_exception(), state, interrupts, std::move(trace), handling);
+            }
             ++retired_;
         }
 
@@ -101,6 +107,8 @@ public:
         // their retirement cycle; discard speculation and restart at committed PC.
         if (mem_wb_.valid && system(mem_wb_.decoded.operation)) {
             if (mem_wb_.decoded.operation == Operation::SfenceVma) mmu.flush_tlb();
+            if (mem_wb_.decoded.operation == Operation::Mret || mem_wb_.decoded.operation == Operation::Sret)
+                clear_reservation(memory, bus);
             trace.flushed = unsigned(if_id_.valid) + unsigned(id_ex_.valid) + unsigned(ex_mem_.valid);
             reset_frontend(state.pc);
             trace.redirected = true;
@@ -206,6 +214,10 @@ public:
     const datapath::dedicated::MulDiv& muldiv() const { return muldiv_; }
 
 private:
+    static void clear_reservation(datapath::dedicated::DataMemory& memory, devices::common::DmaBus* bus) {
+        if (bus) bus->clear_reservation(0);
+        else memory.clear_reservation();
+    }
     static bool system(Operation op) {
         return is_system_operation(op);
     }
@@ -216,8 +228,9 @@ private:
     }
     static bool uses_b(Operation op) {
         // M operations are register ALU operations too, including rs2 hazards.
-        return is_register_alu(op) || is_store(op) || is_conditional_branch(op);
+        return is_register_alu(op) || is_store(op) || op == Operation::ScW || is_conditional_branch(op);
     }
+    static bool memory_result(Operation op) { return is_load(op) || op == Operation::ScW; }
     static bool writes(Operation op) {
         return !is_store(op) && !is_fence(op) && !is_conditional_branch(op) && op != Operation::Mret &&
             op != Operation::Sret && op != Operation::SfenceVma && op != Operation::Wfi &&
@@ -261,11 +274,11 @@ private:
             return (uses_a(consumer.decoded.operation) && matches(producer, consumer.decoded.rs1)) ||
                    (uses_b(consumer.decoded.operation) && matches(producer, consumer.decoded.rs2));
         };
-        if (options_.forwarding) return is_load(id_ex_.decoded.operation) && depends(id_ex_);
+        if (options_.forwarding) return memory_result(id_ex_.decoded.operation) && depends(id_ex_);
         return depends(id_ex_) || depends(ex_mem_);
     }
     std::uint32_t operand(std::uint8_t source, std::uint32_t value, Forward& route) const {
-        if (matches(ex_mem_, source) && !is_load(ex_mem_.decoded.operation) &&
+        if (matches(ex_mem_, source) && !memory_result(ex_mem_.decoded.operation) &&
             !system(ex_mem_.decoded.operation)) {
             route = Forward::ExMem; return ex_mem_.value;
         }
@@ -316,8 +329,7 @@ private:
                     throw RV32Fault(RV32FaultCause::InstructionAddressMisaligned, slot.pc, slot.next_pc);
                 return slot;
             }
-            const bool immediate = is_alu_immediate(instruction.operation) || is_load(instruction.operation) ||
-                is_store(instruction.operation);
+            const bool immediate = is_alu_immediate(instruction.operation) || is_memory_access(instruction.operation);
             const auto result = alu_.evaluate(datapath::dedicated::rv32_alu_control(instruction.operation),
                 slot.a, immediate ? static_cast<std::uint32_t>(instruction.immediate) : slot.b);
             slot.value = result.result;
@@ -331,8 +343,9 @@ private:
                        devices::common::DmaBus* bus, const InterruptSystem& interrupts) {
         if (!slot.valid || slot.fault) return true;
         const auto op = slot.decoded.operation;
-        if (!is_load(op) && !is_store(op)) return true;
-        const bool store = is_store(op);
+        if (!is_memory_access(op)) return true;
+        const bool conditional = op == Operation::ScW;
+        const bool store = is_store(op) || conditional;
         const auto bytes = memory_access_bytes(op);
         try {
             if (slot.address % bytes) throw RV32Fault(store ? RV32FaultCause::StoreAddressMisaligned :
@@ -340,8 +353,16 @@ private:
             if (!bus) {
                 interrupts.check_memory(slot.address, bytes, store ? mmu::AccessType::Write : mmu::AccessType::Read, slot.pc);
                 try {
-                    memory.validate(slot.address, bytes);
-                    if (!store) slot.value = datapath::dedicated::extend_load(memory.read(slot.address, bytes), bytes, signed_load(op));
+                    if (conditional) {
+                        slot.value = memory.store_conditional(slot.address, slot.b) ? 0u : 1u;
+                        slot.external_effect = true;
+                    } else if (op == Operation::LrW) {
+                        slot.value = memory.load_reserved(slot.address);
+                        slot.external_effect = true;
+                    } else if (store) memory.validate(slot.address, bytes);
+                    else {
+                        slot.value = datapath::dedicated::extend_load(memory.read(slot.address, bytes), bytes, signed_load(op));
+                    }
                 } catch (const std::out_of_range&) {
                     throw RV32Fault(store ? RV32FaultCause::StoreAccessFault : RV32FaultCause::LoadAccessFault,
                         slot.pc, slot.address);
@@ -355,8 +376,10 @@ private:
                     interrupts.check_memory(span.physical_address, static_cast<unsigned>(span.size), store
                         ? mmu::AccessType::Write : mmu::AccessType::Read, slot.pc, span.virtual_address);
                 try {
-                    slot.request = bus->submit(0, store ? devices::common::BusOperation::Write :
-                        devices::common::BusOperation::Read, spans.at(0).physical_address, bytes,
+                    using Op = devices::common::BusOperation;
+                    const auto operation = conditional ? Op::StoreConditional : store ? Op::Write :
+                        op == Operation::LrW ? Op::LoadReserved : Op::Read;
+                    slot.request = bus->submit(0, operation, spans.at(0).physical_address, bytes,
                         store ? devices::common::scalar_bytes(slot.b, bytes) : devices::common::Bytes{});
                     slot.external_effect = true;
                 } catch (const std::length_error&) { return false; }
@@ -368,11 +391,13 @@ private:
             if (!bus->ready(*slot.request)) return false;
             const auto result = bus->take(*slot.request);
             slot.request.reset();
-            if (result.status != interconnect::fabric::Status::Success || result.transferred_bytes != bytes ||
+            if (result.status != interconnect::fabric::Status::Success ||
+                (conditional ? !result.conditional_store : result.transferred_bytes != bytes) ||
                 (!store && result.data.size() != bytes))
                 throw RV32Fault(store ? RV32FaultCause::StoreAccessFault : RV32FaultCause::LoadAccessFault,
                     slot.pc, slot.address);
-            if (!store) slot.value = datapath::dedicated::extend_load(devices::common::load_scalar(result.data), bytes, signed_load(op));
+            if (conditional) slot.value = *result.conditional_store ? 0u : 1u;
+            else if (!store) slot.value = datapath::dedicated::extend_load(devices::common::load_scalar(result.data), bytes, signed_load(op));
         } catch (...) { slot.fault = std::current_exception(); }
         return true;
     }
@@ -395,7 +420,7 @@ private:
                 throw RV32Fault(RV32FaultCause::IllegalInstruction, slot.pc, slot.instruction);
             }
         }
-        if (is_store(op)) {
+        if (is_store(op) || (op == Operation::ScW && value == 0)) {
             const auto bytes = memory_access_bytes(op);
             if (!slot.external_effect) memory.write(slot.address, slot.b, bytes);
             result.memory_write = datapath::RV32MemoryWrite{slot.address, slot.b & datapath::dedicated::memory_mask(bytes), bytes};

@@ -25,6 +25,12 @@ inline std::uint32_t sw(unsigned rs2, unsigned rs1, int immediate) {
     const auto bits = static_cast<std::uint32_t>(immediate) & 0xFFFu;
     return ((bits >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | 0x2000u | ((bits & 31u) << 7) | 0x23u;
 }
+inline constexpr std::uint32_t lr_w(unsigned rd, unsigned rs1, unsigned aq_rl = 2) {
+    return 0x1000202fu | (aq_rl << 25) | (rs1 << 15) | (rd << 7);
+}
+inline constexpr std::uint32_t sc_w(unsigned rd, unsigned rs1, unsigned rs2, unsigned aq_rl = 0) {
+    return 0x1800202fu | (aq_rl << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7);
+}
 inline std::uint32_t beq(unsigned rs1, unsigned rs2, int immediate) {
     assert(rs1 < 32 && rs2 < 32 && immediate >= -4096 && immediate <= 4094 && immediate % 2 == 0);
     const auto bits = static_cast<std::uint32_t>(immediate) & 0x1FFFu;
@@ -38,7 +44,7 @@ template<class Exception, class F> void expect_throw(F function) {
     catch (const Exception&) { threw = true; }
     assert(threw);
 }
-inline void compare_architecture(const CPU& a, const CPU& b) {
+inline void compare_architecture(const CPU& a, [[maybe_unused]] const CPU& b) {
     assert(a.pc() == b.pc());
     assert(a.completed_instructions() == b.completed_instructions());
     for (unsigned index = 0; index < 32; ++index) assert(a.registers().read(index) == b.registers().read(index));

@@ -40,7 +40,7 @@ enum class Operation { Add, Sub, Mul, Mulh, Mulhsu, Mulhu, Div, Divu, Rem, Remu,
                        And, Or, Xor, Sll, Srl, Sra, Slt, Sltu,
                        Andi, Ori, Xori, Slli, Srli, Srai, Slti, Sltiu,
                        Lb, Lbu, Lh, Lhu, Sb, Sh, Ecall, Ebreak,
-                       Csrrc, Csrrwi, Csrrsi, Csrrci, Fence, FenceI, Wfi, Sret, SfenceVma };
+                       Csrrc, Csrrwi, Csrrsi, Csrrci, Fence, FenceI, Wfi, Sret, SfenceVma, LrW, ScW };
 
 inline bool is_csr_immediate(Operation op) {
     return op == Operation::Csrrwi || op == Operation::Csrrsi || op == Operation::Csrrci;
@@ -58,9 +58,10 @@ inline bool is_system_operation(Operation op) {
 
 inline bool is_load(Operation op) {
     return op == Operation::Lb || op == Operation::Lbu || op == Operation::Lh ||
-        op == Operation::Lhu || op == Operation::Lw;
+        op == Operation::Lhu || op == Operation::Lw || op == Operation::LrW;
 }
 inline bool is_store(Operation op) { return op == Operation::Sb || op == Operation::Sh || op == Operation::Sw; }
+inline bool is_memory_access(Operation op) { return is_load(op) || is_store(op) || op == Operation::ScW; }
 inline unsigned memory_access_bytes(Operation op) {
     if (op == Operation::Lb || op == Operation::Lbu || op == Operation::Sb) return 1;
     if (op == Operation::Lh || op == Operation::Lhu || op == Operation::Sh) return 2;

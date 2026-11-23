@@ -29,6 +29,7 @@ public:
     }
     bool ready(devices::common::Tag tag) const override { return hardware_->ready(tag); }
     devices::common::BusResult take(devices::common::Tag tag) override { return hardware_->take(tag); }
+    void clear_reservation(devices::common::Master master) override { hardware_->clear_reservation(master); }
     bool is_memory(std::uint32_t address, std::size_t bytes) const override { return port_.is_memory(address, bytes); }
     void snoop_write(std::uint32_t address, const devices::common::Bytes& bytes) { snoops_.push_back({address, bytes}); }
     const soc::cache::CpuPort& hardware() const { return *hardware_; }

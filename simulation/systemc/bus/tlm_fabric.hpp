@@ -32,8 +32,9 @@ public:
         sensitive << clock;
         dont_initialize();
     }
-    void map(std::uint32_t base, std::uint64_t size, unsigned latency, WindowKind kind, std::size_t rank_bytes = 0) {
-        windows_.push_back({base, size, latency, kind, rank_bytes});
+    void map(std::uint32_t base, std::uint64_t size, unsigned latency, WindowKind kind, std::size_t rank_bytes = 0,
+             soc::controller::ReservationSet* reservations = nullptr) {
+        windows_.push_back({base, size, latency, kind, rank_bytes, reservations});
         attach(windows_.size() - 1);
     }
     void reset() {
@@ -45,11 +46,22 @@ public:
         pending_.clear();
         advanced_.notify(sc_core::SC_ZERO_TIME);
         hardware_.reset(new Interconnect(iommu_, config_));
-        for (std::size_t i = 0; i < windows_.size(); ++i) attach(i);
+        for (std::size_t i = 0; i < windows_.size(); ++i) {
+            if (windows_[i].reservations) windows_[i].reservations->clear_all();
+            attach(i);
+        }
     }
+    void clear_reservation(devices::common::Master master) { hardware_->clear_reservation(master); }
     const Interconnect& hardware() const { return *hardware_; }
 private:
-    struct Window { std::uint32_t base; std::uint64_t size; unsigned latency; WindowKind kind; std::size_t rank_bytes; };
+    struct Window {
+        std::uint32_t base;
+        std::uint64_t size;
+        unsigned latency;
+        WindowKind kind;
+        std::size_t rank_bytes;
+        soc::controller::ReservationSet* reservations;
+    };
     struct Pending { sc_core::sc_event done; devices::common::BusResult result{}; };
     void attach(std::size_t index) {
         const auto window = windows_.at(index);
@@ -70,7 +82,10 @@ private:
                 else dram_->cancel(tag, address);
             };
         }
-        if (window.kind == WindowKind::Ram) hardware_->map_memory_endpoint(std::move(endpoint), window.rank_bytes);
+        if (window.kind == WindowKind::Ram) {
+            endpoint.reservations = window.reservations;
+            hardware_->map_memory_endpoint(std::move(endpoint), window.rank_bytes);
+        }
         else hardware_->map_mmio_endpoint(std::move(endpoint));
     }
     devices::common::Bytes forward(std::size_t index, std::uint32_t address,
@@ -109,6 +124,7 @@ private:
         const auto generation = generation_;
         try {
             if ((!write && transaction.get_command() != tlm::TLM_READ_COMMAND) ||
+                (write == interconnect::fabric::is_read(context->operation)) ||
                 !transaction.get_data_ptr() || !transaction.get_data_length() || transaction.get_byte_enable_ptr() ||
                 transaction.get_streaming_width() < transaction.get_data_length())
                 throw std::invalid_argument("unsupported TLM transaction geometry");
@@ -116,8 +132,8 @@ private:
                 if (generation != generation_) throw std::runtime_error("platform reset cancelled queued request");
                 try {
                     const auto* begin = transaction.get_data_ptr();
-                    tag = hardware_->submit(context->master, write ? devices::common::BusOperation::Write
-                        : devices::common::BusOperation::Read, transaction.get_address(), transaction.get_data_length(),
+                    tag = hardware_->submit(context->master, context->operation,
+                        transaction.get_address(), transaction.get_data_length(),
                         write ? devices::common::Bytes(begin, begin + transaction.get_data_length()) : devices::common::Bytes{});
                     break;
                 } catch (const std::length_error&) { sc_core::wait(advanced_); }

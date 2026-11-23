@@ -67,6 +67,9 @@ struct ControlSignals {
     WriteBack write_back = WriteBack::ALU;
     PCSource pc_source = PCSource::Sequential;
     Compare compare = Compare::Equal;
+
+    // SC uses the memory response for rd and conditionally enables the RAM write.
+    bool store_conditional() const { return memory_write && register_write; }
 };
 } // namespace rv32
 } // namespace colab::soc::core::control_unit

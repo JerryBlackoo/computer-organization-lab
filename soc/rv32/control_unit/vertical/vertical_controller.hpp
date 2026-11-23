@@ -17,12 +17,12 @@ inline constexpr unsigned word_bits = 48;
 enum class Op : unsigned {
     Nop, FetchAddress, FetchRead, FetchCapture, LatchIR, Decode,
     ReadOperands, MulStart, MulStep, Alu, EffectiveAddress, Compare,
-    LoadRead, LoadCapture, Finish, Store, WriteRegister, System
+    LoadRead, LoadCapture, Finish, Store, WriteRegister, System, StoreConditional
 };
-inline constexpr std::array<std::uint32_t, 18> op_masks{{
+inline constexpr std::array<std::uint32_t, 19> op_masks{{
     0x00000, 0x00001, 0x00002, 0x00006, 0x00008, 0x00010,
     0x00020, 0x00040, 0x00080, 0x00100, 0x00300, 0x00400,
-    0x00800, 0x01800, 0x18000, 0x1a000, 0x1c000, 0x38000
+    0x00800, 0x01800, 0x18000, 0x1a000, 0x1c000, 0x38000, 0x1e000
 }};
 inline Word assemble(microprogrammed::MicroWord horizontal) {
     (void)microprogrammed::decode(horizontal);

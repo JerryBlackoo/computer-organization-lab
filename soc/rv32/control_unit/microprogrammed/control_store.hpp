@@ -13,10 +13,12 @@ namespace colab::soc::core::control_unit::microprogrammed {
 // 独立于程序/数据 RAM 的控制存储器；构造时装载，此后由控制器只读使用。
 class ControlStore {
 public:
+    enum class Target { Simulator, StandaloneRtl };
     static constexpr std::size_t capacity = 256;
     static constexpr MicroAddress fetch_entry = 0;
 
-    ControlStore() : draft_(capacity) {
+    ControlStore() : ControlStore(Target::Simulator) {}
+    explicit ControlStore(Target target) : draft_(capacity) {
         using P = rv32::Phase;
         using datapath::dedicated::ALUCtr;
         auto& address = put(0, P::FetchAddress); address.control.mar_from_pc = true;
@@ -98,6 +100,14 @@ public:
         for (std::size_t i = 0; i < multiply_divide.size(); ++i)
             muldiv(static_cast<MicroAddress>(200 + i * 4),
                    datapath::dedicated::rv32_alu_control(multiply_divide[i]));
+        if (target == Target::Simulator) {
+            put(sc_entry, P::ReadOperands).control.operands_in = true;
+            effective_address(sc_entry + 1);
+            auto& sc = finish(sc_entry + 2, P::StoreWrite).control;
+            sc.memory_write = true;
+            sc.register_write = true;
+            sc.write_back = rv32::WriteBack::Memory;
+        }
         for (std::size_t i = 0; i < capacity; ++i) {
             if (draft_[i]) {
                 words_[i] = encode(*draft_[i]); phases_[i] = draft_[i]->phase; valid_.set(i);
@@ -139,8 +149,11 @@ public:
         case Operation::Add: return 16;
         case Operation::Addi: return 20;
         case Operation::Sub: return 24;
-        case Operation::Lw: return 28;
+        case Operation::Lw: case Operation::LrW: return 28;
         case Operation::Sw: return 36;
+        case Operation::ScW:
+            if (valid(sc_entry)) return sc_entry;
+            break;
         case Operation::Lb: return 160;
         case Operation::Lbu: return 168;
         case Operation::Lh: return 176;
@@ -171,6 +184,7 @@ public:
         throw std::invalid_argument("no microprogram for operation");
     }
 private:
+    static constexpr MicroAddress sc_entry = 232;
     void memory_sequence(MicroAddress address, MicroAddress source, unsigned length, unsigned bytes, bool sign) {
         for (unsigned i = 0; i < length; ++i) {
             auto word = at(static_cast<MicroAddress>(source + i));

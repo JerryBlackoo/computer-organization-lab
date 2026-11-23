@@ -30,8 +30,7 @@ public:
             if (is_system_operation(instruction.operation) || instruction.operation == Operation::Lui ||
                 instruction.operation == Operation::Auipc || instruction.operation == Operation::Jal ||
                 instruction.operation == Operation::Jalr) break;
-            signals.operand_b = is_alu_immediate(instruction.operation) ||
-                is_load(instruction.operation) || is_store(instruction.operation)
+            signals.operand_b = is_alu_immediate(instruction.operation) || is_memory_access(instruction.operation)
                 ? rv32::OperandB::Immediate : rv32::OperandB::Register;
             signals.alu_op = is_conditional_branch(instruction.operation)
                 ? ALUCtr::Subu : datapath::dedicated::rv32_alu_control(instruction.operation);
@@ -50,7 +49,7 @@ public:
             default: break;
             }
             signals.alu_in = !signals.condition_in;
-            signals.address_in = is_load(instruction.operation) || is_store(instruction.operation);
+            signals.address_in = is_memory_access(instruction.operation);
             break;
         case P::LoadRead: case P::LoadWait1: case P::LoadWait2: case P::LoadWait3:
             signals.data_read = true; break;
@@ -61,6 +60,10 @@ public:
             break;
         case P::StoreWrite:
             signals.memory_write = true; signals.pc_write = true; signals.retire = true;
+            if (instruction.operation == Operation::ScW) {
+                signals.register_write = true;
+                signals.write_back = rv32::WriteBack::Memory;
+            }
             break;
         case P::Branch:
             signals.pc_source = feedback.equal ? rv32::PCSource::Branch : rv32::PCSource::Sequential;

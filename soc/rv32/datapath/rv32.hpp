@@ -63,7 +63,7 @@ public:
                       const dedicated::InstructionMemory& program,
                       const dedicated::DataMemory& memory,
                       bool external_data_port = false,
-                      std::optional<std::uint32_t> external_data = std::nullopt,
+                      std::optional<std::uint32_t> data_response = std::nullopt,
                       bool external_instruction_port = false,
                       std::optional<std::uint32_t> external_instruction = std::nullopt) const {
         using namespace control_unit::rv32;
@@ -124,10 +124,10 @@ public:
             }
         }
         if (signals.data_read && !state.pending_data) {
-            if (external_data_port) {
-                if (!external_data) throw std::logic_error("external load response not ready");
-                step.next.pending_data = dedicated::extend_load(*external_data, signals.memory_bytes, signals.load_signed);
+            if (data_response) {
+                step.next.pending_data = dedicated::extend_load(*data_response, signals.memory_bytes, signals.load_signed);
             } else {
+                if (external_data_port) throw std::logic_error("external load response not ready");
                 validate_data(state, memory, false, signals.memory_bytes);
                 step.next.pending_data = dedicated::extend_load(memory.read(state.mar, signals.memory_bytes),
                     signals.memory_bytes, signals.load_signed);
@@ -138,8 +138,10 @@ public:
             step.next.mdr = *state.pending_data;
             step.next.pending_data.reset();
         }
-        if (signals.memory_write) {
-            if (!external_data_port) validate_data(state, memory, true, signals.memory_bytes);
+        const bool conditional = signals.store_conditional();
+        if (conditional && !data_response) throw std::logic_error("SC response not ready");
+        if (signals.memory_write && (!conditional || *data_response == 0)) {
+            if (!conditional && !external_data_port) validate_data(state, memory, true, signals.memory_bytes);
             step.memory_write = RV32MemoryWrite{state.mar, state.b & dedicated::memory_mask(signals.memory_bytes),
                 signals.memory_bytes};
         }
@@ -147,7 +149,7 @@ public:
             std::uint32_t value = state.alu_out;
             switch (signals.write_back) {
             case WriteBack::ALU: break;
-            case WriteBack::Memory: value = state.mdr; break;
+            case WriteBack::Memory: value = conditional ? *data_response : state.mdr; break;
             case WriteBack::UpperImmediate: value = static_cast<std::uint32_t>(decoded.immediate); break;
             case WriteBack::PcRelative: value = state.pc + static_cast<std::uint32_t>(decoded.immediate); break;
             case WriteBack::ReturnAddress: value = state.pc + 4u; break;
@@ -180,7 +182,7 @@ private:
             ((s.muldiv_start || s.muldiv_step) && (s.alu_in || s.address_in || s.condition_in || s.retire)) ||
             (s.retire != s.pc_write) ||
             ((s.register_write || s.memory_write) && !s.retire) ||
-            (s.register_write && s.memory_write))
+            (s.store_conditional() && (s.memory_bytes != 4 || s.write_back != control_unit::rv32::WriteBack::Memory)))
             throw std::logic_error("incompatible RV32 control signals");
     }
     static void validate_data(const RV32State& state, const dedicated::DataMemory& memory, bool store, unsigned bytes) {

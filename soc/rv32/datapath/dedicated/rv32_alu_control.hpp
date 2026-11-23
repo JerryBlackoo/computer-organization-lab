@@ -8,7 +8,7 @@ inline ALUCtr rv32_alu_control(Operation operation) {
     switch (operation) {
     case Operation::Add: case Operation::Addi: case Operation::Lw: case Operation::Sw:
     case Operation::Lb: case Operation::Lbu: case Operation::Lh: case Operation::Lhu:
-    case Operation::Sb: case Operation::Sh: return ALUCtr::Addu;
+    case Operation::Sb: case Operation::Sh: case Operation::LrW: case Operation::ScW: return ALUCtr::Addu;
     case Operation::Sub: return ALUCtr::Subu;
     case Operation::Mul: return ALUCtr::Mul;
     case Operation::Mulh: return ALUCtr::Mulh;

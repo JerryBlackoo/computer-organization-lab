@@ -5,6 +5,7 @@
 #include <tlm>
 #include <tlm_utils/simple_initiator_socket.h>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 
@@ -12,6 +13,7 @@ namespace colab::simulation::systemc {
 
 struct BusTransaction : tlm::tlm_extension<BusTransaction> {
     devices::common::Master master = 0;
+    devices::common::BusOperation operation = devices::common::BusOperation::Read;
     devices::common::BusResult result{0, 0, interconnect::fabric::Status::BackendError, {}, 0, "no response", false};
     tlm::tlm_extension_base* clone() const override { return new BusTransaction(*this); }
     void copy_from(const tlm::tlm_extension_base& other) override {
@@ -27,19 +29,24 @@ public:
 #if SC_VERSION_MAJOR < 3
     SC_HAS_PROCESS(QueuedTlmPort);
 #endif
-    QueuedTlmPort(sc_core::sc_module_name name, std::uint64_t ram_bytes)
-        : sc_core::sc_module(name), ram_bytes_(ram_bytes) { SC_THREAD(worker); }
+    QueuedTlmPort(sc_core::sc_module_name name, std::uint64_t ram_bytes,
+                  std::function<void(devices::common::Master)> clear_reservation = {})
+        : sc_core::sc_module(name), ram_bytes_(ram_bytes), clear_reservation_(std::move(clear_reservation)) {
+        SC_THREAD(worker);
+    }
     devices::common::Tag submit(devices::common::Master master, devices::common::BusOperation operation,
                                 std::uint64_t address, std::size_t count,
                                 devices::common::Bytes data = {}) override {
         if (busy_) throw std::length_error("TLM model port busy");
-        if (!count || count > 1024 || (operation != devices::common::BusOperation::Read &&
-            operation != devices::common::BusOperation::Write) ||
-            (operation == devices::common::BusOperation::Write ? data.size() != count : !data.empty()))
+        using interconnect::fabric::is_read;
+        using interconnect::fabric::is_write;
+        const bool read = is_read(operation);
+        if ((!read && !is_write(operation)) || !count || count > 1024 ||
+            (read ? !data.empty() : data.size() != count))
             throw std::invalid_argument("invalid queued TLM transaction");
         if (next_tag_ == UINT64_MAX) throw std::overflow_error("TLM tags exhausted");
         const auto tag = next_tag_++;
-        if (operation == devices::common::BusOperation::Read) data.resize(count);
+        if (read) data.resize(count);
         queue_.push_back({tag, generation_, master, operation, address, std::move(data)});
         busy_ = true;
         wake_.notify(sc_core::SC_ZERO_TIME);
@@ -55,6 +62,9 @@ public:
     }
     bool is_memory(std::uint32_t address, std::size_t size) const override {
         return size && address < ram_bytes_ && size <= ram_bytes_ - address;
+    }
+    void clear_reservation(devices::common::Master master) override {
+        if (clear_reservation_) clear_reservation_(master);
     }
     void reset() {
         ++generation_; queue_.clear(); results_.clear(); busy_ = false;
@@ -75,12 +85,13 @@ private:
             tlm::tlm_generic_payload transaction;
             BusTransaction context;
             context.master = job.master;
+            context.operation = job.operation;
             transaction.set_extension(&context);
             struct ExtensionScope {
                 tlm::tlm_generic_payload& payload;
                 ~ExtensionScope() { payload.clear_extension<BusTransaction>(); }
             } extension_scope{transaction};
-            transaction.set_command(job.operation == devices::common::BusOperation::Read
+            transaction.set_command(interconnect::fabric::is_read(job.operation)
                 ? tlm::TLM_READ_COMMAND : tlm::TLM_WRITE_COMMAND);
             transaction.set_address(job.address);
             transaction.set_data_ptr(job.data.data());
@@ -95,6 +106,7 @@ private:
         }
     }
     std::uint64_t ram_bytes_, generation_ = 0;
+    std::function<void(devices::common::Master)> clear_reservation_;
     devices::common::Tag next_tag_ = 1;
     bool busy_ = false;
     sc_core::sc_event wake_;

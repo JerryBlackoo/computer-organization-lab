@@ -11,6 +11,8 @@ namespace colab::soc::core {
 // Sv32 uses the platform's 32-bit physical address width and nine ASID bits.
 class InterruptSystem {
 public:
+    InterruptSystem() = default;
+    explicit InterruptSystem(std::uint32_t hart_id) : hart_id_(hart_id) {}
     static constexpr std::uint32_t SIE = 1u << 1, SPIE = 1u << 5, SPP = 1u << 8;
     static constexpr std::uint32_t MIE = 1u << 3, MPIE = 1u << 7, MEIE = 1u << 11;
     static constexpr std::uint32_t MSIE = 1u << 3, MTIE = 1u << 7, LocalEnables = MSIE | MTIE | MEIE;
@@ -120,7 +122,8 @@ public:
         case 0x342: return mcause_;
         case 0x343: return mtval_;
         case 0x344: return pending();
-        case 0xf11: case 0xf12: case 0xf13: case 0xf14: case 0xf15: return 0;
+        case 0xf14: return hart_id_;
+        case 0xf11: case 0xf12: case 0xf13: case 0xf15: return 0;
         default: throw std::invalid_argument("unsupported privileged CSR");
         }
     }
@@ -197,6 +200,7 @@ private:
         }
         return (target & ~3u) + ((cause & 0x80000000u) && (target & 3u) == 1 ? 4u * number : 0u);
     }
+    std::uint32_t hart_id_ = 0;
     std::uint32_t mstatus_ = 3u << 11, mie_ = 0, mtvec_ = 0, mepc_ = 0, mcause_ = 0, mtval_ = 0, mscratch_ = 0;
     std::uint32_t medeleg_ = 0, mideleg_ = 0, stvec_ = 0, sepc_ = 0, scause_ = 0, stval_ = 0, sscratch_ = 0;
     std::uint32_t supervisor_pending_ = 0;

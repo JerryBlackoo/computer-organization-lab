@@ -63,7 +63,7 @@ public:
           interleaved_dram_(config_.selected_dram_mode() == DramScheduleMode::InterleavedPipeline
               ? std::make_unique<soc::controller::InterleavedDramMemory>(memory_, 0, config_.interleaved_dram) : nullptr),
           instruction_link_("instruction_tlm", config_.memory.capacity_bytes()),
-          data_link_("data_tlm", config_.memory.capacity_bytes()),
+          data_link_("data_tlm", config_.memory.capacity_bytes(), [this](auto master) { fabric_.clear_reservation(master); }),
           hdd_link_("hdd_dma_tlm", config_.memory.capacity_bytes()),
           nvme_link_("nvme_dma_tlm", config_.memory.capacity_bytes()),
           nic_link_("nic_dma_tlm", config_.memory.capacity_bytes()),
@@ -109,7 +109,8 @@ public:
         using WindowKind = TlmFabric::WindowKind;
         fabric_.downstream.bind(ram_target_.socket);
         fabric_.map(0, config_.memory.capacity_bytes(), 2, WindowKind::Ram,
-                    config_.selected_dram_mode() == DramScheduleMode::Off ? 0 : config_.memory.word_bits() / 8);
+                    config_.selected_dram_mode() == DramScheduleMode::Off ? 0 : config_.memory.word_bits() / 8,
+                    &memory_.reservations());
         const auto map_device = [this](auto& target, soc::address_map::Window window, WindowKind kind) {
             fabric_.downstream.bind(target.socket);
             fabric_.map(window.base, window.size, 1, kind);
@@ -219,6 +220,7 @@ public:
 private:
     static SoCConfig clock_config(SoCConfig config, sc_core::sc_time period) {
         if (period == sc_core::SC_ZERO_TIME) throw std::invalid_argument("positive system clock period required");
+        if (config.hart_count != 1) throw std::invalid_argument("SystemC platform has one hart");
         config.disk.tick_ms = period.to_seconds() * 1000.0L;
         return config;
     }

@@ -25,8 +25,8 @@ public:
             if (is_muldiv(instruction.operation) && !feedback.muldiv_done) return P::Execute;
             switch (instruction.operation) {
             case Operation::Lw: case Operation::Lb: case Operation::Lbu:
-            case Operation::Lh: case Operation::Lhu: return P::LoadRead;
-            case Operation::Sw: case Operation::Sb: case Operation::Sh: return P::StoreWrite;
+            case Operation::Lh: case Operation::Lhu: case Operation::LrW: return P::LoadRead;
+            case Operation::Sw: case Operation::Sb: case Operation::Sh: case Operation::ScW: return P::StoreWrite;
             case Operation::Beq: case Operation::Bne: case Operation::Blt: case Operation::Bge:
             case Operation::Bltu: case Operation::Bgeu: return P::Branch;
             default: return P::WriteBack;

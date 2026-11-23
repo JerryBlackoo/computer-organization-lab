@@ -54,10 +54,10 @@ public:
                       core::control_unit::microprogrammed::ControlStore store = {},
                       Execution execution = Execution::MultiCycle, core::pipeline::Options options = {},
                       core::FaultHandling faults = core::FaultHandling::HostException, Translation translation = Translation::Teaching,
-                      core::mmu::TlbConfig tlb = {})
+                      core::mmu::TlbConfig tlb = {}, std::uint32_t hart_id = 0)
         : sv32_(tlb, translation == Translation::Architectural ? core::Sv32::WalkTiming::OnePtePerTick
                                                                : core::Sv32::WalkTiming::Eager),
-          mmu_(tlb), program_(std::move(program)), memory_(data_words), control_(mode, std::move(store)),
+          interrupts_(hart_id), mmu_(tlb), program_(std::move(program)), memory_(data_words), control_(mode, std::move(store)),
           data_words_(data_words), execution_(execution), pipeline_(options), faults_(faults), translation_(translation) {
         if (translation != Translation::Teaching && translation != Translation::Architectural)
             throw std::invalid_argument("unknown address translation model");
@@ -91,10 +91,12 @@ public:
         }
         try { tick_multicycle(); }
         catch (const core::RV32Fault& fault) {
+            clear_reservation();
             if (faults_ == core::FaultHandling::HostException) throw;
             enter_exception(fault);
         }
         catch (const core::mmu::TranslationFault& fault) {
+            clear_reservation();
             if (faults_ == core::FaultHandling::HostException) throw;
             enter_exception(core::rv32_translation_fault(fault, state_.pc));
         }
@@ -104,6 +106,7 @@ private:
         // A trap is accepted only between retired instructions, never during a bus cycle.
         if (control_.at_instruction_boundary() && interrupts_.requested()) {
             state_.pc = interrupts_.enter(state_.pc);
+            clear_reservation();
             state_.pending_instruction.reset(); state_.pending_data.reset();
             record_hold({}, true);
             control_.wait_clock();
@@ -144,7 +147,8 @@ private:
                 throw core::RV32Fault(core::RV32FaultCause::InstructionAccessFault, state_.pc, state_.mar);
             interrupts_.check_memory(state_.mar, 4, core::mmu::AccessType::Execute, state_.pc);
         }
-        std::optional<std::uint32_t> external_data;
+        const bool conditional = signals.store_conditional();
+        std::optional<std::uint32_t> data_response;
         if (bus_ && ((signals.data_read && !state_.pending_data) || signals.memory_write)) {
             if (!pending_bus_) {
                 const auto cause = signals.memory_write ? core::RV32FaultCause::StoreAddressMisaligned
@@ -154,18 +158,22 @@ private:
                     ? core::mmu::AccessType::Write : core::mmu::AccessType::Read);
                 if (!physical) { record_hold(signals); control_.wait_clock(); ++bus_waits_; return; }
                 try {
-                    pending_bus_ = bus_->submit(0, signals.memory_write ? devices::common::BusOperation::Write
-                        : devices::common::BusOperation::Read, *physical, signals.memory_bytes,
+                    using Op = devices::common::BusOperation;
+                    const auto operation = conditional ? Op::StoreConditional : signals.memory_write ? Op::Write :
+                        decoded_.operation == core::Operation::LrW ? Op::LoadReserved : Op::Read;
+                    pending_bus_ = bus_->submit(0, operation, *physical, signals.memory_bytes,
                         signals.memory_write ? devices::common::scalar_bytes(state_.b, signals.memory_bytes) : devices::common::Bytes{});
                 } catch (const std::length_error&) { record_hold(signals); control_.wait_clock(); ++bus_waits_; return; }
                 catch (const std::exception&) { throw_access(signals.memory_write); }
             }
             if (!bus_->ready(*pending_bus_)) { record_hold(signals); control_.wait_clock(); ++bus_waits_; return; }
             auto result = bus_->take(*pending_bus_); pending_bus_.reset();
-            if (result.status != interconnect::fabric::Status::Success || result.transferred_bytes != signals.memory_bytes ||
+            if (result.status != interconnect::fabric::Status::Success ||
+                (conditional ? !result.conditional_store : result.transferred_bytes != signals.memory_bytes) ||
                 (!signals.memory_write && result.data.size() != signals.memory_bytes))
                 throw_access(signals.memory_write);
-            if (!signals.memory_write) external_data = devices::common::load_scalar(result.data);
+            if (conditional) data_response = *result.conditional_store ? 0u : 1u;
+            else if (!signals.memory_write) data_response = devices::common::load_scalar(result.data);
         }
         if (!bus_ && ((signals.data_read && !state_.pending_data) || signals.memory_write)) {
             if (interrupts_.sv32_enabled(signals.memory_write ? core::mmu::AccessType::Write : core::mmu::AccessType::Read))
@@ -175,8 +183,12 @@ private:
                     core::RV32FaultCause::LoadAddressMisaligned, state_.pc, state_.mar);
             interrupts_.check_memory(state_.mar, signals.memory_bytes, signals.memory_write
                 ? core::mmu::AccessType::Write : core::mmu::AccessType::Read, state_.pc);
+            try {
+                if (conditional) data_response = memory_.store_conditional(state_.mar, state_.b) ? 0u : 1u;
+                else if (decoded_.operation == core::Operation::LrW) data_response = memory_.load_reserved(state_.mar);
+            } catch (const std::out_of_range&) { throw_access(signals.memory_write); }
         }
-        auto step = datapath_.evaluate(state_, decoded_, signals, program_, memory_, bus_ != nullptr, external_data,
+        auto step = datapath_.evaluate(state_, decoded_, signals, program_, memory_, bus_ != nullptr, data_response,
                                       instruction_bus_ != nullptr, external_instruction);
         auto next_interrupts = interrupts_;
         if (signals.system) {
@@ -224,7 +236,9 @@ private:
             sv32_.flush(decoded_.rs1 ? std::optional<std::uint32_t>(state_.a) : std::nullopt,
                         decoded_.rs2 ? std::optional<unsigned>(state_.b & 511u) : std::nullopt);
         }
-        if (step.memory_write && !bus_)
+        if (signals.system && (decoded_.operation == core::Operation::Mret || decoded_.operation == core::Operation::Sret))
+            clear_reservation();
+        if (step.memory_write && !bus_ && !conditional)
             memory_.write(step.memory_write->address, step.memory_write->value, step.memory_write->bytes);
         state_ = step.next;
         interrupts_ = next_interrupts;
@@ -278,6 +292,7 @@ public:
     void connect_bus(devices::common::DmaBus& bus) {
         if (execution_ == Execution::Pipelined ? !pipeline_.empty() : !control_.at_instruction_boundary())
             throw std::logic_error("connect CPU bus only while execution is quiescent");
+        if (bus_ != &bus) clear_reservation();
         bus_ = &bus;
     }
     // Optional shared-memory instruction path. Existing ROM/pipeline behavior is unchanged.
@@ -308,6 +323,10 @@ private:
     void tick_pipeline() {
         const auto trace = pipeline_.tick(state_, program_, memory_, mmu_, interrupts_, bus_, faults_);
         record_pipeline_cycle(trace);
+    }
+    void clear_reservation() {
+        if (bus_) bus_->clear_reservation(0);
+        else memory_.clear_reservation();
     }
     void record_pipeline_cycle(const core::pipeline::CycleTrace& trace) {
         RV32CycleTrace cycle{};

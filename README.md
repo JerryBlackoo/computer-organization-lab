@@ -20,7 +20,7 @@ bash examples/systemc/run.sh --interactive --trace /tmp/computer
 
 Enter `on` at the simulator prompt. The default RAM is [256 KiB of DIMM memory](dimm/README.md) across four ranks. The [platform guide](docs/SYSTEMC_PLATFORM.md) covers reset, pause, single-stepping, status inspection, and tracing.
 
-The C++ RV32 model implements RV32I, RV32M, Zicsr, FENCE.I, and M/S/U privilege levels. The SystemC platform supports trap delegation, CLINT timers, and Sv32 paging. Its [bare-metal C tests](examples/compiler_smoke/README.md) boot ELF images and exercise ECALL and trap return, PMP, timer interrupts, and paging. A microkernel remains future work.
+The C++ RV32 model implements RV32I, RV32M, Zicsr, FENCE.I, Zalrsc, and M/S/U privilege levels. The C++ SoC supports shared-memory spinlocks across harts. The SystemC platform supports trap delegation, CLINT timers, and Sv32 paging. Its bare-metal C tests boot ELF images and exercise ECALL and trap return, PMP, timer interrupts, and paging. A microkernel remains future work. [RV32 spinlocks](soc/README.md#rv32-原子指令和双-hart) · [Bare-metal C tests](examples/compiler_smoke/README.md)
 
 ## Implementation guides
 

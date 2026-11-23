@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../soc/controller/reservation/reservation_set.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <deque>
@@ -18,7 +20,10 @@ using Bytes = std::vector<std::uint8_t>;
 using Tag = std::uint64_t;
 using Master = std::uint32_t;
 enum class Timing { Synchronous, Asynchronous, SemiSynchronous, Split };
-enum class Operation { Read, Write };
+enum class Operation { Read, Write, LoadReserved, StoreConditional };
+inline bool is_read(Operation op) { return op == Operation::Read || op == Operation::LoadReserved; }
+inline bool is_write(Operation op) { return op == Operation::Write || op == Operation::StoreConditional; }
+inline bool is_atomic(Operation op) { return op == Operation::LoadReserved || op == Operation::StoreConditional; }
 enum class Status { Success, Unmapped, BackendError, Timeout };
 enum class Phase { Idle, Address, Wait, Ready, Response, Data, Release };
 enum class Sender { None, Requester, Endpoint };
@@ -42,8 +47,10 @@ struct Result {
     Bytes data;
     std::size_t transferred_bytes;
     std::string error;
-    // Only a split READ has a modeled returned completion. Writes are posted.
+    // Split reads have a returned read completion. Ordinary writes are posted.
     bool read_completion;
+    // Set for an acknowledged SC. A failed condition transfers zero bytes to RAM.
+    std::optional<bool> conditional_store{};
 };
 struct Trace {
     std::uint64_t tick = 0;
@@ -74,6 +81,8 @@ struct Endpoint {
     std::function<bool(Tag, Operation, Address, std::size_t)> prepare{};
     std::function<void(Tag, Address)> release{};
     std::function<void(Tag, Address)> cancel{};
+    // The RAM controller owns this monitor and invalidates it on each committed write.
+    soc::controller::ReservationSet* reservations = nullptr;
 };
 
 // Shared physical-address routing and transaction scheduling for RAM and MMIO.
@@ -95,6 +104,8 @@ public:
         if (!endpoint.size || endpoint.size > space - endpoint.base)
             throw std::invalid_argument("invalid endpoint window");
         if (!endpoint.read && !endpoint.write) throw std::invalid_argument("endpoint has no port");
+        if (endpoint.reservations && endpoint.reservations->granule_bytes() < 4)
+            throw std::invalid_argument("LR/SC reservation must cover a word");
         for (const auto& e : endpoints_)
             if (std::uint64_t(endpoint.base) < std::uint64_t(e.base) + e.size &&
                 std::uint64_t(e.base) < std::uint64_t(endpoint.base) + endpoint.size)
@@ -116,6 +127,10 @@ public:
     std::size_t outstanding() const { return outstanding_; }
     const Statistics& statistics() const { return stats_; }
     const Trace& last_tick() const { return trace_; }
+    void clear_reservation(Master master) {
+        for (const auto& endpoint : endpoints_)
+            if (endpoint.reservations) endpoint.reservations->clear(master);
+    }
     bool ready(Tag tag) const { return results_.count(tag) != 0; }
     Result take(Tag tag) {
         auto found = results_.find(tag);
@@ -148,9 +163,10 @@ private:
         Status status = Status::Success;
         std::string error;
         Bytes received;
+        std::optional<bool> conditional_store;
     };
     static void validate(const Request& r) {
-        if (r.operation != Operation::Read && r.operation != Operation::Write)
+        if (!is_read(r.operation) && !is_write(r.operation))
             throw std::invalid_argument("unknown operation");
         if (!r.beat_bytes || r.beat_bytes > 8 || (r.beat_bytes & (r.beat_bytes - 1)) ||
             !r.beats || r.beats > 1024 || r.address % r.beat_bytes)
@@ -158,8 +174,9 @@ private:
         const auto bytes = r.beat_bytes * r.beats;
         if (bytes > (std::uint64_t{1} << 32) - r.address)
             throw std::out_of_range("transfer exceeds 32-bit address space");
-        if ((r.operation == Operation::Write && r.data.size() != bytes) ||
-            (r.operation == Operation::Read && !r.data.empty()))
+        if (is_atomic(r.operation) && (r.beat_bytes != 4 || r.beats != 1))
+            throw std::invalid_argument("LR/SC requires a single aligned word");
+        if (is_read(r.operation) ? !r.data.empty() : r.data.size() != bytes)
             throw std::invalid_argument("payload length does not match operation");
     }
     Job arbitrate() {
@@ -188,7 +205,7 @@ private:
         trace_.req = j.req; trace_.ack = j.ack;
         if (j.mapped) trace_.endpoint = j.endpoint;
         trace_.sender = (phase == Phase::Address ||
-            (phase == Phase::Data && j.request.operation == Operation::Write))
+            (phase == Phase::Data && !is_read(j.request.operation)))
             ? Sender::Requester : Sender::Endpoint;
     }
     std::optional<std::size_t> decode_address(Address address, std::size_t count) const {
@@ -199,6 +216,9 @@ private:
             if (offset < endpoint.size && count <= endpoint.size - offset) return i;
         }
         return std::nullopt;
+    }
+    static Operation data_operation(const Job& j) {
+        return is_read(j.request.operation) ? Operation::Read : Operation::Write;
     }
     void begin(Job& j) {
         trace_job(j, Phase::Address);
@@ -212,14 +232,19 @@ private:
             j.endpoint = *endpoint;
             j.mapped = true;
         }
-        const auto latency = std::max(1u, endpoints_[j.endpoint].preparation_ticks);
+        const auto& endpoint = endpoints_[j.endpoint];
+        if (is_atomic(j.request.operation) && !endpoint.reservations) {
+            j.status = Status::BackendError; j.error = "endpoint does not support LR/SC";
+            return;
+        }
+        const auto latency = std::max(1u, endpoint.preparation_ticks);
         j.ready_at = stats_.ticks + latency;
         j.phase = Phase::Wait;
         if (config_.timing == Timing::Asynchronous) j.req = trace_.req = true;
         if (config_.timing != Timing::Split && endpoints_[j.endpoint].prepare) {
             try {
                 j.backend_started = true;
-                j.backend_ready = endpoints_[j.endpoint].prepare(j.tag, j.request.operation, address(j), j.request.beat_bytes);
+                j.backend_ready = endpoint.prepare(j.tag, data_operation(j), address(j), j.request.beat_bytes);
             } catch (const std::exception& error) {
                 if (endpoints_[j.endpoint].cancel) endpoints_[j.endpoint].cancel(j.tag, address(j));
                 j.status = Status::BackendError; j.error = error.what();
@@ -235,7 +260,7 @@ private:
         bool prepared = false;
         try {
             if (e.prepare && !j.backend_ready) {
-                if (!e.prepare(j.tag, j.request.operation, beat_address, n)) {
+                if (!e.prepare(j.tag, data_operation(j), beat_address, n)) {
                     j.endpoint_wait = true;
                     trace_.phase = Phase::Wait; ++stats_.wait_ticks;
                     if (config_.timing == Timing::Split) { trace_.link_busy = false; trace_.sender = Sender::None; }
@@ -243,17 +268,27 @@ private:
                 }
             }
             prepared = bool(e.prepare);
-            if (j.request.operation == Operation::Read) {
+            if (is_read(j.request.operation)) {
                 if (!e.read) throw std::runtime_error("endpoint is not readable");
-                auto bytes = e.read(address(j), n);
+                auto bytes = e.read(beat_address, n);
                 if (bytes.size() != n) throw std::runtime_error("short endpoint read");
+                if (j.request.operation == Operation::LoadReserved) {
+                    clear_reservation(j.request.master);
+                    e.reservations->reserve(j.request.master, beat_address);
+                }
                 j.received.insert(j.received.end(), bytes.begin(), bytes.end());
                 trace_.data = std::move(bytes);
             } else {
                 if (!e.write) throw std::runtime_error("endpoint is not writable");
                 const auto start = j.request.data.begin() + j.beat * n;
                 Bytes bytes(start, start + n);
-                e.write(address(j), bytes);
+                // Check and write on the same data beat. Preparation and response
+                // phases may interleave with other masters before this point.
+                if (j.request.operation == Operation::StoreConditional) {
+                    j.conditional_store = e.reservations->commit(j.request.master, beat_address);
+                    clear_reservation(j.request.master);
+                }
+                if (j.conditional_store.value_or(true)) e.write(beat_address, bytes);
                 trace_.data = std::move(bytes);
             }
             ++stats_.data_beats; stats_.bytes += n; ++j.beat;
@@ -268,13 +303,18 @@ private:
     }
     void finish(Job j) {
         const bool completion = config_.timing == Timing::Split && j.mapped &&
-                                j.request.operation == Operation::Read;
+                                is_read(j.request.operation);
         if (completion) ++stats_.read_completions;
         if (config_.timing == Timing::Split && j.request.operation == Operation::Write &&
             j.status == Status::Success) ++stats_.posted_writes;
-        if (j.status != Status::Success) ++stats_.errors;
+        if (j.status != Status::Success) {
+            ++stats_.errors;
+            if (is_atomic(j.request.operation)) clear_reservation(j.request.master);
+            j.conditional_store.reset();
+        }
         results_.emplace(j.tag, Result{j.tag, j.request.master, j.status, std::move(j.received),
-            j.beat * j.request.beat_bytes, std::move(j.error), completion});
+            j.conditional_store.value_or(true) ? j.beat * j.request.beat_bytes : 0,
+            std::move(j.error), completion, j.conditional_store});
         --outstanding_; ++stats_.completed; trace_.completed = true;
     }
     void tick_exclusive() {
@@ -293,7 +333,7 @@ private:
             const bool sync = config_.timing == Timing::Synchronous;
             const auto elapsed = stats_.ticks - (j.ready_at - std::max(1u, endpoints_[j.endpoint].preparation_ticks));
             if (j.backend_started && !j.backend_ready) {
-                try { j.backend_ready = endpoints_[j.endpoint].prepare(j.tag, j.request.operation, address(j), j.request.beat_bytes); }
+                try { j.backend_ready = endpoints_[j.endpoint].prepare(j.tag, data_operation(j), address(j), j.request.beat_bytes); }
                 catch (const std::exception& error) {
                     j.status = Status::BackendError; j.error = error.what();
                     if (endpoints_[j.endpoint].cancel) endpoints_[j.endpoint].cancel(j.tag, address(j));
@@ -344,7 +384,7 @@ private:
             j.phase = Phase::Wait;
             try {
                 j.backend_started = true;
-                j.backend_ready = endpoints_[j.endpoint].prepare(j.tag, j.request.operation, address(j), j.request.beat_bytes);
+                j.backend_ready = endpoints_[j.endpoint].prepare(j.tag, data_operation(j), address(j), j.request.beat_bytes);
             } catch (const std::exception& error) {
                 j.status = Status::BackendError; j.error = error.what();
                 if (endpoints_[j.endpoint].cancel) endpoints_[j.endpoint].cancel(j.tag, address(j));
@@ -368,7 +408,7 @@ private:
             if (j.phase == Phase::Address) {
                 begin(j); pending_.push_back(std::move(j));
             } else if (j.phase == Phase::Wait) {
-                if (j.request.operation == Operation::Read) {
+                if (j.request.operation != Operation::Write) {
                     trace_job(j, Phase::Response); ++stats_.response_phases;
                 } else {
                     // A posted write has local queue readiness, NOT a returned completion.

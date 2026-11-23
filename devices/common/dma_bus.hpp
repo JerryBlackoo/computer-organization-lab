@@ -13,10 +13,13 @@ class DmaBus {
 public:
     virtual ~DmaBus() = default;
     // Submission only queues a request. The system, never a requester, clocks the bus.
+    // An adapter must preserve LR/SC semantics or reject the operation.
     virtual Tag submit(Master master, BusOperation operation, std::uint64_t address,
                        std::size_t count, Bytes data = {}) = 0;
     virtual bool ready(Tag tag) const = 0;
     virtual BusResult take(Tag tag) = 0;
+    // Sideband from a hart at trap entry/return, with no data transaction in flight.
+    virtual void clear_reservation(Master) {}
     // Optional RAM-window query used by CPU cache adapters; MMIO stays uncached.
     virtual bool is_memory(std::uint32_t, std::size_t) const { return false; }
 };
