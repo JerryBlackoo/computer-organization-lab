@@ -2,7 +2,8 @@
 
 `soc::controller::DramTiming` 将单个总线数据拍排入命令状态机，按目标 Rank/Bank 的
 真实打开行选择 `PRE → ACT → READ/WRITE → 数据就绪`，行命中跳过 PRE/ACT。
-`tRP`、`tRCD`、`tCAS` 以平台有效时钟拍计数，均须为正；同一时刻只有一个 DRAM 数据拍在处理。
+`tRP`、`tRCD`、`tCAS` 以平台有效时钟拍计数，均须为正；单时钟平台为系统拍，
+SystemC `--clock-mode multi` 为 DRAM 域拍（默认 8 µs）。同一时刻只有一个 DRAM 数据拍在处理。
 PRE/ACT 实际广播到 DIMM 中所选 Rank 的各芯片，数据拍就绪后才由原内存端口完成读写和监听通知。
 另有可选的多 Bank 交叉教学模型，参数、流水条件和 Fabric 限制见 [INTERLEAVED_DRAM.md](INTERLEAVED_DRAM.md)。
 
@@ -20,6 +21,8 @@ SystemC 平台和旧 `SoC` 都支持该配置。默认仍为 `enable_timed_dram=
 以保留原有教学实验；两拍命中先接受查找、下一有效拍读取数据，期间监听写入仍可更新该行。
 SystemC 的 CPU、I/D Cache、DMA 和调试总线请求共享同一时序控制器；直接调用宿主
 `Memory::read/write` 是功能调试旁路，不经过该时序状态机，应在机器暂停且控制器空闲时使用。
+多域平台还会在宿主写的 RAM 提交和保留集失效之前检查 CPU 域监听队列；队列满时写入以
+`length_error` 拒绝，RAM、LR/SC 保留集与 Cache 都保持原值，恢复运行消费队列后可重试。
 `Memory::inspect` 则直接观察存储单元，不改变打开行和访问统计，可在运行中用于调试或检查完成标志。
 窄于 32 位的 Rank 会将总线事务拆成不跨 Rank 字的数据拍；例如 8 位 Rank 的字读取需要四个数据拍。
 拆分后的多拍访问不是单个不可分割的数据拍，其他总线请求可能在拍间观察到部分写入。

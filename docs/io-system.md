@@ -74,6 +74,12 @@ NVMe 的 SQ/CQ、数据缓冲和 NIC 的 TX/RX 缓冲都位于同一份 DIMM。
 
 主设备从不自行 tick 总线，也不在 DMA 内部运行 CPU。请求最早下一系统 tick 才能获得服务。
 共享互连的 `Fabric` 位于 `interconnect/fabric.hpp`，实现按 master 轮转、每 master FIFO、tag、准备延迟和分离事务。
+
+以上单 tick 顺序适用于默认单时钟模式和 C++ `SoC`。SystemC `--clock-mode multi` 下
+CPU、Fabric、DRAM、PCIe、NVMe、HDD、NIC 和板级时基各自按域边沿推进；同刻边沿先全部登记后执行；
+CPU⇄Fabric 与设备 DMA 经 `DomainDmaBus` 两沿队列，RAM 数据拍经 `MemoryDomain`，
+BAR/设备寄存器经 `MmioDomain`/`PcieLink` 在 PCIe 边沿分段转发，设备/CPU IRQ 经 `LevelSync`
+两级同步，RAM→Cache 写监听经 CPU 域两沿队列。C++ `SoC` 仍保持单 tick。
 默认主存准备延迟为两拍；流水线等待返回时保持 MEM 及上游，WB 可排空，
 同一请求不会重复读取有副作用的 DATA。多周期执行继续保持原访存微状态。
 CPU 算术指令可以在 DMA 请求等待期间正常推进。当前没有实现三种主存共享策略的运行时切换。

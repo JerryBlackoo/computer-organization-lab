@@ -4,6 +4,12 @@
 仲裁和事务调度。这里保留原实验和 `pcie.hpp` 兼容入口，`pcie::Fabric` 与 `PCIe` 对应同一个 `fabric::Fabric`。
 完整整机连线见 [I/O 系统](../../docs/io-system.md)。
 
+SystemC 多时钟域模式（`--clock-mode multi`）为 PCIe 增加独立 `pcie` 时钟：BAR 和设备 DMA 按
+`Fabric → PCIe → 设备` 和 `设备 → PCIe → Fabric` 在 PCIe 边沿用 `PcieLink` 实际分段转发；
+消息在每段第二个接收边沿可见。每段队列满时先确认容量再移动消息，重试不会丢失 DMA 读数据。
+这里的 `pcie` 时钟域与本目录的 `Timing::Asynchronous` 四相协议是两件事：后者是单时钟总线事务时序，
+不是跨时钟域同步器。默认单时钟实验的四种定时行为不变。
+
 ## 独立总线实验的连接方式
 
 - `adapters.hpp` 的 `map_memory` 可复用 `soc::controller::Memory` 或 `simulation::MemoryAccess` 的读写接口。
