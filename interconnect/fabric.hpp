@@ -81,6 +81,17 @@ struct Endpoint {
     std::function<bool(Tag, Operation, Address, std::size_t)> prepare{};
     std::function<void(Tag, Address)> release{};
     std::function<void(Tag, Address)> cancel{};
+    // Called once per fabric job before the first beat. A cross-domain RAM
+    // backend uses it to capture the master and the full write payload.
+    std::function<void(Tag, Master, Operation, Address, std::size_t, const Bytes&)> announce{};
+    // A backend that performs LR/SC in its own domain owns the reservation
+    // check and write. `handles_atomics` suppresses the fabric's local checks.
+    bool handles_atomics = false;
+    std::function<std::optional<bool>(Tag)> atomic_result{};
+    // Called when a job finishes so a backend can release per-tag staging.
+    std::function<void(Tag)> forget{};
+    // Optional sideband used when the reservation set lives in another domain.
+    std::function<void(Master)> clear_reservation{};
     // The RAM controller owns this monitor and invalidates it on each committed write.
     soc::controller::ReservationSet* reservations = nullptr;
 };
@@ -128,8 +139,10 @@ public:
     const Statistics& statistics() const { return stats_; }
     const Trace& last_tick() const { return trace_; }
     void clear_reservation(Master master) {
-        for (const auto& endpoint : endpoints_)
-            if (endpoint.reservations) endpoint.reservations->clear(master);
+        for (const auto& endpoint : endpoints_) {
+            if (endpoint.clear_reservation) endpoint.clear_reservation(master);
+            else if (endpoint.reservations) endpoint.reservations->clear(master);
+        }
     }
     bool ready(Tag tag) const { return results_.count(tag) != 0; }
     Result take(Tag tag) {
@@ -160,6 +173,7 @@ private:
         Phase phase = Phase::Address;
         bool mapped = false, req = false, ack = false, endpoint_wait = false;
         bool backend_started = false, backend_ready = false;
+        bool announced = false;
         Status status = Status::Success;
         std::string error;
         Bytes received;
@@ -233,10 +247,20 @@ private:
             j.mapped = true;
         }
         const auto& endpoint = endpoints_[j.endpoint];
-        if (is_atomic(j.request.operation) && !endpoint.reservations) {
+        if (is_atomic(j.request.operation) && !endpoint.reservations && !endpoint.handles_atomics) {
             j.status = Status::BackendError; j.error = "endpoint does not support LR/SC";
             return;
         }
+        if (!j.announced && endpoint.announce) {
+            try {
+                endpoint.announce(j.tag, j.request.master, j.request.operation,
+                    j.request.address, j.request.beat_bytes * j.request.beats, j.request.data);
+            } catch (const std::exception& error) {
+                j.status = Status::BackendError; j.error = error.what();
+            }
+            j.announced = true;
+        }
+        if (j.status != Status::Success) return;
         const auto latency = std::max(1u, endpoint.preparation_ticks);
         j.ready_at = stats_.ticks + latency;
         j.phase = Phase::Wait;
@@ -268,6 +292,25 @@ private:
                 }
             }
             prepared = bool(e.prepare);
+            if (is_atomic(j.request.operation) && e.handles_atomics) {
+                if (j.request.operation == Operation::LoadReserved) {
+                    if (!e.read) throw std::runtime_error("endpoint is not readable");
+                    auto bytes = e.read(beat_address, n);
+                    if (bytes.size() != n) throw std::runtime_error("short endpoint read");
+                    j.received.insert(j.received.end(), bytes.begin(), bytes.end());
+                    trace_.data = std::move(bytes);
+                } else {
+                    // The backend performed the reservation check and write in
+                    // its own clock domain; no separate e.write may follow.
+                    j.conditional_store = e.atomic_result ? e.atomic_result(j.tag) : std::nullopt;
+                    const auto start = j.request.data.begin() + j.beat * n;
+                    trace_.data = Bytes(start, start + n);
+                }
+                ++stats_.data_beats; stats_.bytes += n; ++j.beat;
+                if (prepared && e.release) e.release(j.tag, beat_address);
+                j.backend_started = j.backend_ready = false;
+                return j.status != Status::Success || j.beat == j.request.beats;
+            }
             if (is_read(j.request.operation)) {
                 if (!e.read) throw std::runtime_error("endpoint is not readable");
                 auto bytes = e.read(beat_address, n);
@@ -309,9 +352,13 @@ private:
             j.status == Status::Success) ++stats_.posted_writes;
         if (j.status != Status::Success) {
             ++stats_.errors;
-            if (is_atomic(j.request.operation)) clear_reservation(j.request.master);
+            if (is_atomic(j.request.operation) &&
+                (!j.mapped || !endpoints_[j.endpoint].handles_atomics))
+                clear_reservation(j.request.master);
             j.conditional_store.reset();
         }
+        if (j.mapped && endpoints_[j.endpoint].forget)
+            endpoints_[j.endpoint].forget(j.tag);
         results_.emplace(j.tag, Result{j.tag, j.request.master, j.status, std::move(j.received),
             j.conditional_store.value_or(true) ? j.beat * j.request.beat_bytes : 0,
             std::move(j.error), completion, j.conditional_store});

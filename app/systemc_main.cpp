@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 namespace sc = colab::simulation::systemc;
+namespace clk = colab::simulation::clock;
 namespace common = colab::devices::common;
 using namespace colab;
 
@@ -25,6 +26,64 @@ static std::uint32_t number(const std::string& text) {
     if (first == last || result.ec != std::errc{} || result.ptr != last)
         throw std::invalid_argument("expected a 32-bit decimal/hex number");
     return value;
+}
+static std::uint64_t number64(const std::string& text) {
+    const bool hex = text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    const auto first = text.data() + (hex ? 2 : 0);
+    const auto last = text.data() + text.size();
+    std::uint64_t value = 0;
+    const auto result = std::from_chars(first, last, value, hex ? 16 : 10);
+    if (first == last || result.ec != std::errc{} || result.ptr != last)
+        throw std::invalid_argument("expected a 64-bit decimal/hex number");
+    return value;
+}
+static std::uint64_t clock_time(const std::string& text) {
+    std::uint64_t multiplier = 1;
+    std::string value = text;
+    const auto ends_with = [&](const char* suffix) {
+        return value.size() > 2 && value.compare(value.size() - 2, 2, suffix) == 0;
+    };
+    if (ends_with("ms")) { multiplier = 1'000'000'000ull; value.resize(value.size() - 2); }
+    else if (ends_with("us")) { multiplier = 1'000'000ull; value.resize(value.size() - 2); }
+    else if (ends_with("ns")) { multiplier = 1'000ull; value.resize(value.size() - 2); }
+    else if (ends_with("ps")) { multiplier = 1ull; value.resize(value.size() - 2); }
+    const auto base = number64(value);
+    if (base > std::numeric_limits<std::uint64_t>::max() / multiplier)
+        throw std::overflow_error("clock time overflow");
+    return base * multiplier;
+}
+static void apply_clock_period(clk::ClockConfig& config, const std::string& text) {
+    const auto equals = text.find('=');
+    if (equals == std::string::npos) throw std::invalid_argument("expected clock-period domain=time");
+    const auto domain = text.substr(0, equals);
+    const auto value = clock_time(text.substr(equals + 1));
+    // Zero is the internal "use the ratio-derived default" sentinel, so an
+    // explicit zero override must fail instead of silently selecting default.
+    if (!value) throw std::invalid_argument("clock period must be positive");
+    if (domain == "cpu") config.cpu_period_override_ps = value;
+    else if (domain == "fabric") config.fabric_period_override_ps = value;
+    else if (domain == "memory" || domain == "dram") config.memory_period_override_ps = value;
+    else if (domain == "pcie") config.pcie_period_override_ps = value;
+    else if (domain == "nvme") config.nvme_period_override_ps = value;
+    else if (domain == "hdd") config.hdd_period_override_ps = value;
+    else if (domain == "nic") config.nic_period_override_ps = value;
+    else if (domain == "board") config.board_period_override_ps = value;
+    else throw std::invalid_argument("unknown clock domain " + domain);
+}
+static void apply_clock_phase(clk::ClockConfig& config, const std::string& text) {
+    const auto equals = text.find('=');
+    if (equals == std::string::npos) throw std::invalid_argument("expected clock-phase domain=time");
+    const auto domain = text.substr(0, equals);
+    const auto value = clock_time(text.substr(equals + 1));
+    if (domain == "cpu") config.cpu_phase_ps = value;
+    else if (domain == "fabric") config.fabric_phase_ps = value;
+    else if (domain == "memory" || domain == "dram") config.memory_phase_ps = value;
+    else if (domain == "pcie") config.pcie_phase_ps = value;
+    else if (domain == "nvme") config.nvme_phase_ps = value;
+    else if (domain == "hdd") config.hdd_phase_ps = value;
+    else if (domain == "nic") config.nic_phase_ps = value;
+    else if (domain == "board") config.board_phase_ps = value;
+    else throw std::invalid_argument("unknown clock domain " + domain);
 }
 static void status(sc::Platform& machine) {
     std::cout << "power=" << (machine.powered() ? "on" : "off") << " time=" << sc_core::sc_time_stamp()
@@ -172,6 +231,7 @@ int sc_main(int argc, char** argv) {
         std::uint32_t entry = 0x8000, limit = 200000;
         bool console = false, entry_supplied = false, dram_banks_supplied = false;
         SoCConfig config; config.disk.spin_up_ms = 1;
+        clk::ClockConfig clocking;
         for (int i = 1; i < argc; ++i) {
             const std::string flag = argv[i];
             if (flag == "--interactive") { console = true; continue; }
@@ -184,7 +244,10 @@ int sc_main(int argc, char** argv) {
                           << "                [--timed-dram] [--dram-trcd N] [--dram-trp N] [--dram-tcas N]\n"
                           << "                [--interleaved-dram] [--dram-banks N] [--dram-ta N] [--dram-bus N]\n"
                           << "                [--dram-interleaved-trp N] [--dram-no-bank-check]\n"
-                          << "                [--icache-hit-cycles 1|2] [--dcache-hit-cycles 1|2]\n";
+                          << "                [--icache-hit-cycles 1|2] [--dcache-hit-cycles 1|2]\n"
+                          << "                [--clock-mode single|multi] [--clock-period domain=time]\n"
+                          << "                [--clock-phase domain=time]  (time: 100ps, 8ns, 2us, 1ms)\n"
+                          << "                domains: cpu fabric memory/dram pcie nvme hdd nic board\n";
                 return 0;
             }
             if (++i >= argc) throw std::invalid_argument("missing option value");
@@ -203,6 +266,16 @@ int sc_main(int argc, char** argv) {
             else if (flag == "--dram-banks") { config.memory.rank.dram_chip.banks = number(argv[i]); dram_banks_supplied = true; }
             else if (flag == "--icache-hit-cycles") config.instruction_cache_hit_cycles = number(argv[i]);
             else if (flag == "--dcache-hit-cycles") config.data_cache_hit_cycles = number(argv[i]);
+            else if (flag == "--clock-mode") {
+                const std::string mode = argv[i];
+                if (mode == "single" || mode == "legacy")
+                    clocking.mode = clk::ClockConfig::Mode::LegacySingleClock;
+                else if (mode == "multi")
+                    clocking.mode = clk::ClockConfig::Mode::IndependentDomains;
+                else throw std::invalid_argument("clock mode must be single or multi");
+            }
+            else if (flag == "--clock-period") apply_clock_period(clocking, argv[i]);
+            else if (flag == "--clock-phase") apply_clock_phase(clocking, argv[i]);
             else throw std::invalid_argument("unknown option " + flag);
         }
         if (config.dram_mode == DramScheduleMode::InterleavedPipeline && !dram_banks_supplied)
@@ -220,7 +293,8 @@ int sc_main(int argc, char** argv) {
                 : examples::guest::hdd_read(examples::guest::IoMode::DmaInterrupt)).relocated(entry);
             boot = {image.entry_point, image.instructions, image.constants};
         }
-        sc::Platform machine("computer", std::move(boot), sc_core::sc_time(50, sc_core::SC_US), config);
+        sc::Platform machine("computer", std::move(boot), sc_core::sc_time(50, sc_core::SC_US), config,
+                             soc::core::FaultHandling::MachineTrap, clocking);
         common::Bytes expected(512);
         for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<std::uint8_t>(i * 73 + 5);
         if (!custom_image) {
@@ -239,7 +313,10 @@ int sc_main(int argc, char** argv) {
         if (!trace_path.empty()) {
             trace.reset(sc_core::sc_create_vcd_trace_file(trace_path.c_str()));
             if (!trace) throw std::runtime_error("cannot create trace");
-            trace->set_time_unit(1, sc_core::SC_NS); machine.trace(trace.get());
+
+            if (clocking.independent_domains()) trace->set_time_unit(1, sc_core::SC_PS);
+            else trace->set_time_unit(1, sc_core::SC_NS);
+            machine.trace(trace.get());
         }
         if (console) { interactive(machine); return 0; }
         machine.power_on();

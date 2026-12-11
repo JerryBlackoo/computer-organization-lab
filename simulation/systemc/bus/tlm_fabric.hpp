@@ -2,6 +2,9 @@
 
 #include "pcie_request.hpp"
 #include "../adapters/queued_tlm_port.hpp"
+#include "../time_ps.hpp"
+#include "../../memory_domain.hpp"
+#include "../../mmio_domain.hpp"
 #include "../../../soc/controller/memory/dram_timing.hpp"
 #include "../../../soc/controller/memory/interleaved_dram_memory.hpp"
 #include "../../../soc/controller/pcie/pcie.hpp"
@@ -24,17 +27,28 @@ public:
     TlmFabric(sc_core::sc_module_name name, const sc_core::sc_event& clock,
               soc::controller::IOMMU& iommu, interconnect::fabric::Config config = {},
               soc::controller::DramTiming* dram = nullptr,
-              soc::controller::InterleavedDramMemory* interleaved = nullptr)
-        : sc_core::sc_module(name), iommu_(iommu), config_(config), hardware_(new Interconnect(iommu, config)), dram_(dram), interleaved_(interleaved) {
+              soc::controller::InterleavedDramMemory* interleaved = nullptr,
+              colab::simulation::MemoryDomain* memory_domain = nullptr,
+              const sc_core::sc_event* memory_clock = nullptr)
+        : sc_core::sc_module(name), iommu_(iommu), config_(config), hardware_(new Interconnect(iommu, config)),
+          dram_(dram), interleaved_(interleaved), memory_domain_(memory_domain) {
         if (dram_ && interleaved_) throw std::invalid_argument("DRAM schedulers are mutually exclusive");
+        if (memory_domain_ && (dram_ || interleaved_))
+            throw std::invalid_argument("an async memory domain owns DRAM scheduling");
         upstream.register_b_transport(this, &TlmFabric::transport);
         SC_METHOD(on_clock);
         sensitive << clock;
         dont_initialize();
+        if (memory_clock) {
+            SC_METHOD(on_memory_clock);
+            sensitive << *memory_clock;
+            dont_initialize();
+        }
     }
     void map(std::uint32_t base, std::uint64_t size, unsigned latency, WindowKind kind, std::size_t rank_bytes = 0,
-             soc::controller::ReservationSet* reservations = nullptr) {
-        windows_.push_back({base, size, latency, kind, rank_bytes, reservations});
+             soc::controller::ReservationSet* reservations = nullptr,
+             colab::simulation::MmioDomain* mmio = nullptr) {
+        windows_.push_back({base, size, latency, kind, rank_bytes, reservations, mmio});
         attach(windows_.size() - 1);
     }
     void reset() {
@@ -45,6 +59,7 @@ public:
         }
         pending_.clear();
         advanced_.notify(sc_core::SC_ZERO_TIME);
+        if (memory_domain_) memory_domain_->reset();
         hardware_.reset(new Interconnect(iommu_, config_));
         for (std::size_t i = 0; i < windows_.size(); ++i) {
             if (windows_[i].reservations) windows_[i].reservations->clear_all();
@@ -61,10 +76,65 @@ private:
         WindowKind kind;
         std::size_t rank_bytes;
         soc::controller::ReservationSet* reservations;
+        colab::simulation::MmioDomain* mmio;
     };
     struct Pending { sc_core::sc_event done; devices::common::BusResult result{}; };
     void attach(std::size_t index) {
         const auto window = windows_.at(index);
+        if (window.kind == WindowKind::Ram && memory_domain_) {
+            interconnect::fabric::Endpoint endpoint{window.base, window.size, window.latency, {}, {}, "async DIMM"};
+            endpoint.announce = [this](auto tag, auto master, auto op, auto address, auto bytes, const auto& data) {
+                memory_domain_->announce(tag, master, op, address, bytes, data);
+            };
+            endpoint.prepare = [this](auto tag, auto op, auto address, auto bytes) {
+                return memory_domain_->prepare(tag, op, address, bytes, now_ps());
+            };
+            endpoint.read = [this](auto address, auto count) {
+                return memory_domain_->take_read(memory_domain_->current_tag(), address, count, now_ps());
+            };
+            endpoint.write = [this](auto address, const auto&) {
+                memory_domain_->take_write(memory_domain_->current_tag(), address, now_ps());
+            };
+            endpoint.handles_atomics = true;
+            endpoint.atomic_result = [this](auto tag) {
+                return memory_domain_->atomic_result(tag, now_ps());
+            };
+            endpoint.release = [this](auto tag, auto address) { memory_domain_->release(tag, address); };
+            endpoint.cancel = [this](auto tag, auto address) { memory_domain_->cancel(tag, address); };
+            endpoint.forget = [this](auto tag) { memory_domain_->forget(tag); };
+            endpoint.clear_reservation = [this](auto master) {
+                memory_domain_->clear_reservation(master, now_ps());
+            };
+            hardware_->map_memory_endpoint(std::move(endpoint), window.rank_bytes);
+            return;
+        }
+        if (window.mmio) {
+            const auto window_index = index;
+            interconnect::fabric::Endpoint endpoint{window.base, window.size, window.latency, {}, {}, "async MMIO"};
+            endpoint.announce = [this, window_index](auto tag, auto, auto operation, auto address,
+                                                      auto bytes, const auto& data) {
+                windows_.at(window_index).mmio->announce(tag, operation, address, bytes, data);
+            };
+            endpoint.prepare = [this, window_index](auto tag, auto operation, auto address, auto bytes) {
+                return windows_.at(window_index).mmio->prepare(tag, operation, address, bytes, now_ps());
+            };
+            endpoint.read = [this, window_index](auto address, auto count) {
+                auto* mmio = windows_.at(window_index).mmio;
+                return mmio->take_read(mmio->current_tag(), address, count, now_ps());
+            };
+            endpoint.write = [this, window_index](auto address, const auto&) {
+                auto* mmio = windows_.at(window_index).mmio;
+                mmio->take_write(mmio->current_tag(), address, now_ps());
+            };
+            endpoint.cancel = [this, window_index](auto tag, auto address) {
+                windows_.at(window_index).mmio->cancel(tag, address);
+            };
+            endpoint.forget = [this, window_index](auto tag) {
+                windows_.at(window_index).mmio->forget(tag);
+            };
+            hardware_->map_mmio_endpoint(std::move(endpoint));
+            return;
+        }
         interconnect::fabric::Endpoint endpoint{window.base, window.size, window.latency,
             [this, index](auto address, auto count) { return forward(index, address, devices::common::Bytes(count), false); },
             [this, index](auto address, const auto& data) { forward(index, address, data, true); }, "TLM endpoint"};
@@ -163,11 +233,18 @@ private:
         }
         advanced_.notify(sc_core::SC_ZERO_TIME);
     }
+    void on_memory_clock() {
+        if (memory_domain_) memory_domain_->tick(now_ps());
+    }
+    static colab::simulation::clock::Time now_ps() {
+        return sc_now_ps();
+    }
     soc::controller::IOMMU& iommu_;
     interconnect::fabric::Config config_;
     std::unique_ptr<Interconnect> hardware_;
     soc::controller::DramTiming* dram_;
     soc::controller::InterleavedDramMemory* interleaved_;
+    colab::simulation::MemoryDomain* memory_domain_;
     std::vector<Window> windows_;
     std::map<devices::common::Tag, Pending*> pending_;
     sc_core::sc_event advanced_;

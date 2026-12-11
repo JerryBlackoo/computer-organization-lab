@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -125,6 +126,10 @@ public:
 
     void write(Address address, const Bytes& data) {
         if (data.empty()) return;
+        // The guard runs before any DIMM word, reservation or statistics change,
+        // so a rejected host write leaves RAM and LR/SC state untouched.
+        if (write_guard_ && !write_guard_(address, data.size()))
+            throw std::length_error("memory write rejected: notification capacity unavailable");
         const auto& mapping = locate(address, data.size());
         const auto local = static_cast<std::size_t>(address - mapping.base);
         const auto width = mapping.module->geometry().word_bits() / 8;
@@ -156,6 +161,12 @@ public:
         write_observer_ = std::move(observer);
     }
 
+    // Pre-flight check for writes that must reserve downstream notification
+    // capacity before storage commits. Returning false rejects the whole write.
+    void set_write_guard(std::function<bool(Address, std::size_t)> guard) {
+        write_guard_ = std::move(guard);
+    }
+
     std::function<Bytes(Address, std::size_t)> reader() {
         return [this](Address address, std::size_t size) { return read(address, size); };
     }
@@ -182,6 +193,7 @@ private:
     Statistics statistics_;
     ReservationSet reservations_;
     std::function<void(Address, const Bytes&)> write_observer_;
+    std::function<bool(Address, std::size_t)> write_guard_;
 };
 
 } // namespace colab::soc::controller

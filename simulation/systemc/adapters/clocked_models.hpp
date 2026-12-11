@@ -1,10 +1,12 @@
 #pragma once
 
 #include "queued_tlm_port.hpp"
+#include "../../clock/clock_domain.hpp"
 #include "../../../soc/cache/cpu_port.hpp"
 #include "../../../soc/rv32/core.hpp"
 #include "../../../soc/controller/interrupt/interrupt.hpp"
 #include "../../../devices/clint/clint.hpp"
+#include <deque>
 #include <functional>
 #include <tlm_utils/simple_target_socket.h>
 
@@ -16,8 +18,8 @@ public:
     SC_HAS_PROCESS(CacheModule);
 #endif
     CacheModule(sc_core::sc_module_name name, const sc_core::sc_event& clock,
-                QueuedTlmPort& port, soc::cache::Config config = soc::cache::CpuPort::default_config(), bool enabled = true,
-                unsigned hit_cycles = 1)
+                devices::common::DmaBus& port, soc::cache::Config config = soc::cache::CpuPort::default_config(),
+                bool enabled = true, unsigned hit_cycles = 1)
         : sc_core::sc_module(name), port_(port), config_(config), enabled_(enabled), hit_cycles_(hit_cycles) {
         reset();
         SC_METHOD(on_clock); sensitive << clock; dont_initialize();
@@ -41,7 +43,7 @@ private:
         snoops_.clear();
         hardware_->tick();
     }
-    QueuedTlmPort& port_;
+    devices::common::DmaBus& port_;
     soc::cache::Config config_;
     bool enabled_;
     unsigned hit_cycles_;
@@ -49,15 +51,63 @@ private:
     std::unique_ptr<soc::cache::CpuPort> hardware_;
 };
 
+// Level crossing with a deterministic two-active-edge delay. The sender side
+// keeps the latest level; the receiver applies a change only after two edges
+// that actually ran in its domain.
+class LevelSync {
+public:
+    void configure(const clock::ClockDomain* receiver) { receiver_ = receiver; }
+    void set(bool value) {
+        if (!receiver_) { visible_ = value; pending_ = value; events_.clear(); return; }
+        if (value == pending_) return;
+        pending_ = value;
+        events_.push_back({value, receiver_->active_edges() + 2});
+    }
+    void apply() {
+        if (!receiver_) return;
+        while (!events_.empty() && events_.front().target <= receiver_->active_edges()) {
+            visible_ = events_.front().value;
+            events_.pop_front();
+        }
+    }
+    bool value() const { return visible_; }
+    void reset() { visible_ = false; pending_ = false; events_.clear(); }
+
+private:
+    struct Event {
+        bool value;
+        std::uint64_t target;
+    };
+    const clock::ClockDomain* receiver_ = nullptr;
+    bool visible_ = false, pending_ = false;
+    std::deque<Event> events_;
+};
+
 // Device source levels are latched by their owning models and sampled in the
 // IRQ phase. MMIO acknowledgement occurs in the earlier bus phase.
 class IrqLatch : public devices::common::IrqSink {
 public:
+    void configure(const clock::ClockDomain* receiver) {
+        for (auto& sync : syncs_) sync.configure(receiver);
+    }
     void set_irq(unsigned source, bool asserted) override {
         if (!source || source >= levels.size()) throw std::out_of_range("IRQ source");
-        levels[source] = asserted;
+        syncs_[source].set(asserted);
+        levels[source] = syncs_[source].value();
+    }
+    void apply() {
+        for (unsigned i = 1; i < levels.size(); ++i) {
+            syncs_[i].apply();
+            levels[i] = syncs_[i].value();
+        }
+    }
+    void reset_levels() {
+        levels.fill(false);
+        for (auto& sync : syncs_) sync.reset();
     }
     std::array<bool, 32> levels{};
+private:
+    std::array<LevelSync, 32> syncs_{};
 };
 
 class InterruptModule : public sc_core::sc_module {
@@ -71,9 +121,10 @@ public:
         : sc_core::sc_module(name), sources_(sources) {
         SC_METHOD(sample); sensitive << clock << refresh_; dont_initialize();
     }
-    void reset() { hardware = {}; sources_.levels.fill(false); refresh_.notify(sc_core::SC_ZERO_TIME); }
+    void reset() { hardware = {}; sources_.reset_levels(); refresh_.notify(sc_core::SC_ZERO_TIME); }
 private:
     void sample() {
+        sources_.apply();
         for (unsigned i = 1; i < sources_.levels.size(); ++i) hardware.set_irq(i, sources_.levels[i]);
         pending.write(hardware.requested());
     }
@@ -88,8 +139,9 @@ public:
 #if SC_VERSION_MAJOR < 3
     SC_HAS_PROCESS(DeviceModule);
 #endif
-    DeviceModule(sc_core::sc_module_name name, const sc_core::sc_event& clock, Factory factory)
-        : sc_core::sc_module(name), factory_(std::move(factory)) {
+    DeviceModule(sc_core::sc_module_name name, const sc_core::sc_event& clock, Factory factory,
+                 std::function<void()> before_tick = {})
+        : sc_core::sc_module(name), factory_(std::move(factory)), before_tick_(std::move(before_tick)) {
         reset();
         SC_METHOD(on_clock); sensitive << clock; dont_initialize();
     }
@@ -99,8 +151,12 @@ public:
     void tick() override { hardware_->tick(); }
     Model& hardware() { return *hardware_; }
 private:
-    void on_clock() { tick(); }
+    void on_clock() {
+        if (before_tick_) before_tick_();
+        tick();
+    }
     Factory factory_;
+    std::function<void()> before_tick_;
     std::unique_ptr<Model> hardware_;
 };
 
@@ -111,8 +167,9 @@ public:
 #if SC_VERSION_MAJOR < 3
     SC_HAS_PROCESS(ClintModule);
 #endif
-    ClintModule(sc_core::sc_module_name name, const sc_core::sc_event& clock)
-        : sc_core::sc_module(name), clock_(clock) {
+    ClintModule(sc_core::sc_module_name name, const sc_core::sc_event& clock,
+                std::function<void()> before_tick = {})
+        : sc_core::sc_module(name), clock_(clock), before_tick_(std::move(before_tick)) {
         SC_METHOD(update); sensitive << clock_ << refresh_; dont_initialize();
     }
     void reset() { hardware = {}; refresh_.notify(sc_core::SC_ZERO_TIME); }
@@ -121,10 +178,14 @@ public:
     void tick() override { hardware.tick(); }
 private:
     void update() {
-        if (clock_.triggered()) tick();
+        if (clock_.triggered()) {
+            if (before_tick_) before_tick_();
+            tick();
+        }
         timer_irq.write(hardware.timer_pending()); software_irq.write(hardware.software_pending());
     }
     const sc_core::sc_event& clock_;
+    std::function<void()> before_tick_;
     sc_core::sc_event refresh_;
 };
 
