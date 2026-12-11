@@ -183,6 +183,8 @@ Bank 支持 1～8 位 I/O，Rank 总位宽支持 1～64 位。超出位宽的数
 刷新在此模型中维护选择路径、扫描计数器和统计；未模拟电容漏电、丢失数据、保持时间或自动刷新调度。
 未加入 tRCD/tRP/tRAS/CAS 延迟、共享命令/数据总线、突发传输、ECC 或 DRAM 请求调度队列。
 所以低位交叉目前能验证地址分布和独立行状态，尚不能用于计算并行带宽提升。
+SystemC `--clock-mode multi` 时，内存控制器和上述可选时序按 DRAM 域边沿推进；
+DIMM 仍由内存事务驱动，不新增独立 DIMM 时钟。
 现可运行 [`Cache → 控制器 → DIMM 示例`](../examples/memory_system/cache_dram.cpp)：
 
 ```bash

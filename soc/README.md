@@ -36,3 +36,12 @@ retry:
 ```
 
 运行 `bash tests/run_pipeline.sh` 可验证双 hart 并发递增、竞争失败重试、DMA 作废保留以及异常处理。实现范围为 C++ 教学模型的 `Zalrsc` 指令，`misa.A` 保持为 0。
+
+## SystemC 多时钟域
+
+根目录 `main.cpp` 的 16 位演示、独立 `RV32Core` 测试和 C++ `SoC` 仍按单系统节拍运行，
+`SoC::tick()` 的调用顺序未变。正式 SystemC `Platform` 在 `--clock-mode multi` 下为 CPU、Fabric、
+DRAM、PCIe、NVMe、HDD、NIC 和板级时基建立独立时钟域；CPU⇄Fabric 经 `DomainDmaBus`，
+RAM 数据拍经 `MemoryDomain`，BAR/设备 DMA 经 `MmioDomain`/`DomainDmaBus` 的 `PcieLink`
+在 PCIe 边沿分段转发，设备/CPU IRQ 经 `LevelSync` 两级同步，RAM→Cache 写监听经 CPU 域两沿队列。
+默认不带该开关时仍是原有单时钟行为。详见 `docs/SYSTEMC_PLATFORM.md` 和 `docs/TIMING_CONTRACT.md`。

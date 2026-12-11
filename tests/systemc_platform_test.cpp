@@ -6,6 +6,7 @@
 #include <set>
 
 namespace sc = colab::simulation::systemc;
+namespace clk = colab::simulation::clock;
 namespace common = colab::devices::common;
 using namespace colab;
 
@@ -136,6 +137,8 @@ static TrapFixture trap_image(const std::string& scenario) {
 int sc_main(int argc, char** argv) {
     try {
         const std::string scenario = argc > 1 ? argv[1] : "nvme";
+        if (scenario == "multiclock_ns") sc_core::sc_set_time_resolution(1, sc_core::SC_NS);
+        else if (scenario == "multiclock_fs") sc_core::sc_set_time_resolution(1, sc_core::SC_FS);
         const bool machine_trap = scenario.compare(0, 5, "trap_") == 0;
         std::optional<TrapFixture> expected_trap;
         auto image = (scenario == "nvme" || scenario == "timed_nvme") ? examples::guest::nvme_read().relocated(0x8000)
@@ -203,7 +206,8 @@ int sc_main(int argc, char** argv) {
             a.label("done"); a.label("wait"); a.lw(6, 3, 0); a.sw(6, 0, 0x60); a.beq(0, 0, "wait");
             image = a.finish().relocated(0x8000);
         }
-        if (scenario == "lrsc") {
+        if (scenario == "lrsc" || scenario == "multiclock_lrsc" ||
+            scenario == "multiclock_lrsc_timed" || scenario == "multiclock_lrsc_interleaved") {
             examples::guest::Assembler a;
             a.li(1, 0x7000); a.li(2, 42); a.lw(8, 1, 0);
             a.emit(rv32_test::lr_w(3, 1)); a.emit(rv32_test::sc_w(4, 1, 2, 1));
@@ -238,7 +242,36 @@ int sc_main(int argc, char** argv) {
         if (scenario == "fetch_fault") {
             image.entry_point = static_cast<std::uint32_t>(SoCConfig{}.memory.capacity_bytes() - 4); image.instructions = {0x00100093}; image.constants.clear();
         }
+if (scenario == "multiclock_host_write") {
+            examples::guest::Assembler a;
+            a.li(1, 0x7000);
+            a.label("done"); a.lw(2, 1, 0); a.sw(2, 0, 0x60); a.beq(0, 0, "done");
+            image = a.finish().relocated(0x8000);
+            image.constants.push_back({0x7000, 7}); // Keep the li constant-pool entry.
+        }
+        if (scenario == "multiclock_boot4k") {
+            image.instructions.resize(1024, 0x00000013); // 4 KiB of boot text.
+            image.constants.clear();
+        }
         SoCConfig config; config.disk.spin_up_ms = 1;
+        if (scenario == "multiclock_lrsc_timed") config.enable_timed_dram = true;
+        if (scenario == "multiclock_lrsc_interleaved") {
+            config.dram_mode = DramScheduleMode::InterleavedPipeline;
+            config.memory.rank.dram_chip.banks = 4;
+        }
+        clk::ClockConfig clocking;
+        if (scenario == "multiclock" || scenario == "multiclock_steps" ||
+            scenario == "multiclock_fast_cpu" || scenario == "multiclock_lrsc" ||
+            scenario == "multiclock_lrsc_timed" || scenario == "multiclock_lrsc_interleaved" ||
+            scenario == "multiclock_ns" || scenario == "multiclock_fs" ||
+            scenario == "multiclock_boot4k" || scenario == "multiclock_backpressure" ||
+            scenario == "multiclock_long_time" || scenario == "multiclock_host_write") {
+            clocking.mode = clk::ClockConfig::Mode::IndependentDomains;
+            if (scenario == "multiclock_fast_cpu") clocking.cpu = {10, 1};
+            if (scenario == "multiclock_backpressure") clocking.cpu_period_override_ps = 100'000'000'000; // 100 ms.
+            if (scenario == "multiclock_long_time") clocking.cpu_period_override_ps = 1'000'000'000; // 1 ms.
+            if (scenario == "multiclock_host_write") clocking.cpu_period_override_ps = 100'000'000; // 100 us.
+        }
         if (scenario == "timed_memory" || scenario == "timed_nvme") {
             config.enable_timed_dram = true;
             config.instruction_cache_hit_cycles = 2; config.data_cache_hit_cycles = 2;
@@ -251,7 +284,8 @@ int sc_main(int argc, char** argv) {
         sc::Platform machine("computer", std::move(boot),
             sc_core::sc_time(50, sc_core::SC_US), config,
             scenario == "illegal" || scenario == "fetch_fault" || scenario == "subword_mmio_load" || scenario == "subword_mmio_store"
-                ? soc::core::FaultHandling::HostException : soc::core::FaultHandling::MachineTrap);
+                ? soc::core::FaultHandling::HostException : soc::core::FaultHandling::MachineTrap,
+            clocking);
         machine.nand().write(0, pattern());
         if (scenario == "hdd" || scenario == "multi_master") {
             machine.disk().power_on(); machine.disk().advance(1);
@@ -401,7 +435,8 @@ int sc_main(int argc, char** argv) {
                 common::load32(machine.memory().read(0x7100, 4)) == 0x12345678 &&
                 machine.cpu().bus_waits() && !machine.cpu().interrupts().exceptions(),
                 "fenced data/doorbell/DMA ordering differed");
-        } else if (scenario == "lrsc") {
+        } else if (scenario == "lrsc" || scenario == "multiclock_lrsc" ||
+                   scenario == "multiclock_lrsc_timed" || scenario == "multiclock_lrsc_interleaved") {
             const auto& monitor = machine.memory().reservations();
             until(machine, [&] { return monitor.armed(0); });
             machine.memory().write(0x7004, {0x5a});
@@ -584,6 +619,90 @@ int sc_main(int argc, char** argv) {
             require(masters.count(0) && masters.count(1) && masters.count(2) && masters.count(3),
                     "not every CPU/DMA master received bus service");
             require(common::load32(machine.memory().read(0x60, 4)) > 0, "CPU failed to progress during DMA");
+        } else if (scenario == "multiclock_host_write") {
+            until(machine, [&] { return common::load32(machine.memory().read(0x60, 4)) == 7; });
+            machine.pause();
+            bool full = false;
+            for (unsigned i = 0; i < 64 && !full; ++i) {
+                try {
+                    machine.memory().write(0x6000, common::word_bytes(i));
+                } catch (const std::length_error&) {
+                    full = true;
+                }
+            }
+            require(full, "host writes did not fill the snoop queue");
+            bool rejected = false;
+            try {
+                machine.memory().write(0x7000, common::word_bytes(9));
+            } catch (const std::length_error&) {
+                rejected = true;
+            }
+            require(rejected, "host RAM write must be rejected when the snoop queue is full");
+            require(common::load32(machine.memory().read(0x7000, 4)) == 7,
+                    "rejected host RAM write changed memory before notification capacity existed");
+            machine.run(2); // Drain the queued snoops on active CPU edges.
+            machine.memory().write(0x7000, common::word_bytes(9));
+            until(machine, [&] { return common::load32(machine.memory().read(0x60, 4)) == 9; });
+            require(common::load32(machine.memory().read(0x7000, 4)) == 9,
+                    "host RAM write did not reach memory after capacity returned");
+        } else if (scenario == "multiclock_boot4k") {
+            until(machine, [&] { return common::load32(machine.memory().read(0x60, 4)) == 50; });
+            require(common::load32(machine.memory().read(image.entry_point + 4092, 4)) == 0x00000013,
+                    "4 KiB boot image tail was not loaded");
+        } else if (scenario == "multiclock_backpressure") {
+            constexpr unsigned count = 64;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto tag = machine.debug_port().submit(0, common::BusOperation::Write,
+                                                             0x2000 + i * 4, 4, common::word_bytes(i + 1));
+                until(machine, [&] { return machine.debug_port().ready(tag); }, 10);
+                require(machine.debug_port().take(tag).status == interconnect::pcie::Status::Success,
+                        "RAM write failed under snoop backpressure");
+                require(common::load32(machine.memory().read(0x2000 + i * 4, 4)) == i + 1,
+                        "RAM write payload differs under snoop backpressure");
+            }
+            require(machine.memory_domain_statistics() && machine.memory_domain_statistics()->errors == 0,
+                    "snoop backpressure reported a RAM write error");
+        } else if (scenario == "multiclock_long_time") {
+            constexpr std::uint64_t probe = 4'504'000'000'000'001ull;
+            require(sc::time_ps(sc::time_from_ps(probe)) == probe,
+                    "picosecond conversion lost integer precision");
+            constexpr std::uint64_t far = 20'000'000'000'000'001ull; // 20,000 s + 1 ps.
+            require(sc::time_ps(sc::time_from_ps(far)) == far,
+                    "large picosecond conversion wrapped in an intermediate product");
+            machine.run(4'503);
+            require(machine.cycles.read() == 4'504, "long multi-domain run lost CPU edges");
+            require(sc::sc_now_ps() > 4'503'000'000'000ull, "long run stopped before its last edge");
+        } else if (scenario == "multiclock" || scenario == "multiclock_steps" ||
+                   scenario == "multiclock_fast_cpu" || scenario == "multiclock_ns" ||
+                   scenario == "multiclock_fs") {
+            const std::uint64_t target = scenario == "multiclock_fast_cpu" ? 100 : 50;
+            if (scenario == "multiclock_steps")
+                while (machine.cycles.read() < target) machine.step();
+            else
+                machine.run(target - 1); // The common step already executed the first active edge.
+
+            require(machine.cycles.read() == target, "multi-domain CPU edge count differs");
+            require(machine.fabric_cycles.read() == 20, "Fabric edge count differs");
+            require(machine.memory_cycles.read() == 12, "memory edge count differs");
+            require(machine.pcie_cycles.read() == 10, "PCIe edge count differs");
+            require(machine.nvme_cycles.read() == 7, "NVMe edge count differs");
+            require(machine.hdd_cycles.read() == 2, "HDD edge count differs");
+            require(machine.nic_cycles.read() == 5, "NIC edge count differs");
+            require(machine.board_cycles.read() == 2, "board edge count differs");
+            require(machine.timebase_hz() == 20000.0, "board timebase differs");
+            require(machine.clint().time() == 2, "CLINT did not advance on the board clock");
+            const auto hdd_tick = machine.disk().config().tick_ms;
+            require(hdd_tick > 0.0499L && hdd_tick < 0.0501L,
+                    "HDD mechanical time must be 0.05 ms per 50 us domain edge");
+            const auto expected_time = [&] {
+                if (scenario == "multiclock_ns")
+                    return sc_core::sc_time(100'001, sc_core::SC_NS);
+                return sc_core::sc_time(
+                    scenario == "multiclock_fast_cpu" ? 101'000'001 : 100'000'001,
+                    sc_core::SC_PS);
+            }();
+            require(sc_core::sc_time_stamp() == expected_time,
+                    "multi-domain run/step stopped at a different simulated time");
         } else {
             const auto before = sc_core::sc_time_stamp();
             machine.run(4);

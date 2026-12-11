@@ -42,12 +42,19 @@ quit                退出
 `run` 以小批次调用 SystemC 内核，在批次之间接收命令，不跨线程调用 `sc_start()`。
 Platform API 目前只供同一仿真线程在 SystemC 内核挂起时调用，不保证线程安全。
 未来 GUI 必须通过消息队列把 Power/Reset/step 等操作串行投递到该线程，不能从 GUI 线程直接调用。
-暂停时不推进模拟时间，也不推进 CPU、DMA 和总线。时钟域的使能由统一控制器管理；
-测试中直接调用 `sc_start()` 仍可推进全局时间，但被暂停的硬件域保持不动。
+暂停后不再执行任何硬件域回调。测试中直接调用 `sc_start()` 仍可推进全局时间，但 CPU、DMA、总线和各设备保持不动；
+暂停期间推进的时钟边沿只用于保持相位，不计入跨域两沿延迟。
 
 VCD 为指定路径加 `.vcd`，包含 power_good、reset、clock、PC、周期数、退休指令、
 IRQ、总线阶段/请求/应答/主设备、NVMe 完成命令数及 HDD DMA 进度。
 也包含 `timer_count`、`timer_pending`、`uart_rx_ready` 和 `uart_tx_ready`。
+多域模式包含 `cpu_clock`、`fabric_clock`、`memory_clock`、`pcie_clock`、`nvme_clock`、
+`hdd_clock`、`nic_clock`、`board_clock`，以及 `fabric_cycles`、`memory_cycles`、
+`pcie_cycles`、`nvme_cycles`、`hdd_cycles`、`nic_cycles`、`board_cycles` 各域有效拍数；
+`cpu_irq`、`cpu_timer_irq`、`cpu_software_irq` 是同步后的 CPU 中断输入。
+各域拍数在对应域的 publish 边沿更新，不等到 CPU 边沿。trace 时间单位单时钟为 1 ns，多域为 1 ps
+（CLI 默认 1 ps 分辨率）；平台构造时校验周期/相位可被当前 SystemC 时间分辨率整除，1 fs 或更细
+分辨率同样可用。
 异常相关信号为 `exception_entries`、`synchronous_trap`、`mcause`、`mepc` 和 `mtval`。
 可通过 GTKWave 等 VCD 查看器打开 `/tmp/computer.vcd`。
 
@@ -86,10 +93,79 @@ CPU 取指同样来自 DIMM。`RV32Core` 新增可选指令总线和启动 PC，
 
 ## 时间、可见性和复位
 
-第一版是一个时钟域，默认周期 50μs，用于缩放教学实验，并非真实 CPU/PCIe 频率。
+默认仍是单时钟域，周期 50μs，用于缩放教学实验，并非真实 CPU/PCIe 频率。
 HDD 的每拍毫秒增量从该周期换算。总线和设备现有等待拍数仍需按具体研究目标校准。
 
-每个有效时钟沿由 `PhaseClock` 按下列阶段发送事件；相邻阶段通过 delta cycle 隔开：
+### 多时钟域模式（`--clock-mode multi`）
+
+`--clock-mode multi` 在同一个 SystemC 内核里为下列部件建立独立时钟域；不带该开关时仍是上面的单时钟平台。
+
+| 域 | 教学周期 | 在该域边沿推进的部件 |
+|---|---:|---|
+| CPU | 2 µs | RV32、I/D Cache、CPU 中断采样 |
+| Fabric | 5 µs | Fabric 仲裁、地址译码、IOMMU、中断控制器 |
+| DRAM | 8 µs | 内存控制器、DIMM 读写、可选 PRE/ACT/CAS 状态机 |
+| PCIe | 10 µs | BAR 寄存器事务和 PCIe 事务桥 |
+| NVMe | 13 µs | NVMe 门铃、SQ/CQ、控制器和介质等待 |
+| HDD | 50 µs | HDD 控制器、DMA、机械时间推进 |
+| NIC | 17 µs | NIC 状态机和 DMA |
+| 板级时基 | 50 µs | CLINT、教学 Timer、UART |
+
+默认以 100 kHz（10 µs）为参考，按整数倍/分频配置；`--clock-period domain=time`
+和 `--clock-phase domain=time` 可直接覆盖周期和初相，时间单位支持 `ps`、`ns`、`us`、`ms`。
+显式零周期（如 `--clock-period cpu=0ns`）会被拒绝；零只作为内部“使用默认周期”的哨兵，
+不会静默回退到默认值。例如：
+
+```bash
+bash examples/systemc/run.sh --clock-mode multi --demo nvme --timed-dram \
+  --clock-period dram=8us --clock-phase nvme=1us --trace /tmp/colab-multi-nvme
+```
+
+多域下 `step()` 仍推进一个**有效 CPU 拍**，`run(N)` 推进 N 个 CPU 拍。返回前会执行到该 CPU 边沿为止
+其他域的所有事件。批量 `run(N)` 与 N 次 `step()` 停在同一模拟时间。截止时刻是最后一个 CPU 边沿
+加上边界探针，探针取 `1 ps` 与 SystemC 时间分辨率中的较大值。平台构造时校验各域的周期和相位
+可用该分辨率表示。1 ns 分辨率的示例停在 `100,001 ns`，1 fs 和默认 1 ps 分辨率的示例停在
+`100,000,001 ps`。`run(N)` 在设置预算前校验含探针的截止时刻同时落在 `uint64` 皮秒时间线和
+SystemC 原生时间范围内。超范围时在推进前抛出 `overflow_error`，模拟时间和 CPU 拍数保持调用前的值。
+各域 `sc_clock` 执行范围内的正常翻转，并取消越出原生范围或皮秒时间线的后续翻转，最后一个合法边沿
+仍可执行。外部进程调用 `sc_pause()` 时，`run(N)` 将 delta cycle 的推进计为进展，恢复内核并运行到
+原定截止时刻。运行期间异常退出时清零剩余预算。
+`cycles` 和 `cpu_clock` 是 CPU 拍数，各域 `*_cycles` 给出对应域有效拍数。`timebase_hz()` 取板级时基，
+默认 20 kHz，因此 `mtime` 每个板级边沿加 1。
+
+跨域合同：一次跨域消息最早在**发送之后的第二个接收域有效边沿**可见；同刻边沿不算第一次采样。
+同一时刻的边沿先全部登记并推进接收域有效计数，再执行各域回调；发送域不会因执行顺序把接收域同刻边沿算作第一次。
+CPU⇄Fabric 通过 `DomainDmaBus` 的有界队列：CPU 提交后，请求在第二个 Fabric 有效边沿进入下游，
+完成再经过两个 CPU 有效边沿才被 Cache 消费。CPU⇄Fabric⇄DRAM 的 RAM 数据拍通过 `MemoryDomain`：
+Fabric 只在自己的边沿提交和轮询，DIMM 读写、LR/SC 检查和条件写都在 DRAM 边沿完成，回程再经过
+两个 Fabric 边沿。PCIe/设备 BAR 与设备 DMA 通过 `MmioDomain` / `DomainDmaBus` 的 `PcieLink`
+做真正的分段转发：PCIe 边沿把 Fabric 段队列搬入设备段队列，回程同样逐段搬回；每个队列满时先确认容量
+再移动消息，重试不会丢失 DMA 读数据。设备边沿先应用门铃/寄存器，再推进设备状态机。
+设备/CPU IRQ 经 `LevelSync` 两级同步到 Fabric，再两级同步到 CPU。
+LR/SC 清保留侧带在 CPU→Fabric 和 Fabric→DRAM 两段都按 master 和目标接收域有效边沿合并。
+同一边沿的重复清除共用一个槽位，跨不同边沿的清除分别生效。Fabric 边沿先向下游端口提交可见的数据
+请求，再转发清除。DRAM 边沿先把可见请求放入待处理队列，再应用已可见的清除，随后执行本边沿的数据拍。
+设备状态机（NVMe/HDD/NIC）和板级设备分别按自己的域推进，HDD 机械时间按 HDD 域周期换算成
+0.05 ms/边沿。RAM 写提交后的 Cache 监听经 CPU 域两个有效边沿的 `Snoop` 队列进入 Cache，
+并在 Cache 消费依赖该写的填充/写穿响应之前应用。写监听队列是有界的：DRAM 域在提交 RAM 写
+和作废 LR/SC 保留之前先预留通知容量，预留失败时请求留在 DRAM 域并在后续内存边沿重试，
+因此不会出现 RAM 已改而请求报错的中间状态。宿主在暂停期间直接调用 `Memory::write` 走功能
+旁路，平台在 RAM 提交和保留集失效之前先检查时间范围和同一个监听队列。时间超范围时抛出
+`overflow_error`，队列满时抛出 `length_error`。RAM、LR/SC 保留与 Cache 都保持旧值，
+队列满的情况可在恢复运行并消费队列后重试。冷启动清零和镜像装载
+发生在 Cache 为空、CPU 仍在复位时，装载路径不产生监听通知，4 KiB 及更大的裸二进制不会占满队列。
+平台的时间换算直接使用 `sc_time::value()` 的整数刻度（按分辨率换算到皮秒），先约分再乘并检查
+溢出，超出 `uint64` 皮秒时间线时抛错，不经过浮点秒；长模拟不会累积皮秒级漂移或静默回绕。
+
+单时钟模式的复位保持两个系统周期。多域模式保持一个 GCD 参考间隔，默认为 1 µs，
+含 1 ps 相位时为 1 ps。上电和复位在修改电源状态、CPU 或 RAM 前，校验整个保持区间是否落在
+模型皮秒时间线和 SystemC 原生范围内。超范围时抛出 `overflow_error`，模拟时间和硬件状态保持
+调用前的值。外部进程在保持期间调用 `sc_pause()` 时，平台恢复内核并等待原定截止时刻再释放复位。
+暂停和断电期间，域边沿继续推进但不执行域回调；这些边沿只保持时钟相位，不计入跨域两沿延迟，
+恢复时不会补跑积压的旧边沿。`DomainDmaBus`、`MemoryDomain`、`MmioDomain` 和 `PcieLink` 的队列在复位时清空，
+`Memory` 的保留集也清空。
+
+单时钟模式下，每个有效时钟沿由 `PhaseClock` 按下列阶段发送事件；相邻阶段通过 delta cycle 隔开：
 
 1. 总线推进、提交 RAM/MMIO 副作用、唤醒 TLM 响应线程。
 2. 各 Cache 和设备独立推进自己的状态机，提交新的 DMA 请求。
@@ -99,7 +175,7 @@ HDD 的每拍毫秒增量从该周期换算。总线和设备现有等待拍数�
 
 delta cycle 不消耗物理模拟时间。这个阶段合同保证同一阶段里各独立模块的执行顺序
 不改变跨阶段响应的可见性；没有直接把多个会修改共享对象的旧 `tick()` 随意挂到同一时钟沿。
-后续可在保留通信合同的基础上拆分多时钟域，而非简单修改几个 `sc_clock` 周期。
+多域模式保留同样的阶段/可见性合同，改为按域边沿和跨域队列执行。
 
 冷上电清空 RAM 并装入启动镜像，保留 NAND 和磁记录数据。复位保留 RAM 和存储介质，
 取消在途总线请求、Cache 填充、DMA、设备命令及 IRQ，重建这些普通 C++ 控制对象；
@@ -345,7 +421,8 @@ wfi_wait_cycles、mtime、mtimecmp、mtip、msip。原 `irq_pending` 仅表示�
 
 定时器位于 MMIO 基址 `0x40000000`，只接受对齐的 32 位访问，通过中断控制器的源 4
 触发 CPU 的机器态外部中断；这不是 RISC-V CLINT/`mtime` 机器定时器。
-每个有效硬件周期计数一次，暂停和复位期间不计数，周期的真实模拟时间由平台时钟决定。
+每个有效硬件周期计数一次，暂停和复位期间不计数，周期的真实模拟时间由平台时钟决定；
+多域模式下该有效周期指 50 µs 板级时基拍。
 
 | 偏移 | 寄存器 | 行为 |
 |---|---|---|
@@ -379,6 +456,14 @@ bash tests/run_io.sh
 bash tests/run_pipeline.sh
 bash tests/run_cpu_cache.sh
 bash tests/run_control_units.sh
+```
+
+多域模式新增：
+
+```bash
+ctest --test-dir /tmp/colab-systemc-build -R 'multiclock|memory_domain' --output-on-failure
+bash examples/systemc/run.sh --clock-mode multi --demo nvme
+bash examples/systemc/run.sh --clock-mode multi --demo hdd
 ```
 
 SystemC 测试覆盖信号延迟、供电/复位握手、TLM 延迟、真实 RAM 取指、CPU 访存等待、

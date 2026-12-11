@@ -14,6 +14,39 @@ SystemC 每个有效时钟依次推进总线、部件、IRQ、CPU 和观测相�
 普通 ALU、PMP 检查可在拍内完成。暂停、复位、等待总线与 fault 的实际语义分别见
 `docs/SYSTEMC_PLATFORM.md` 和 `docs/control-unit.md`。不能由 C++ 对象大小推导控制字宽。
 
+## 多时钟域平台
+
+SystemC `Platform` 默认仍是单时钟（50 µs/拍），现有基线与 C++ `SoC` 不变。
+`--clock-mode multi` 显式启用独立域：CPU 2 µs、Fabric 5 µs、内存 8 µs、PCIe 10 µs、
+NVMe 13 µs、HDD 50 µs、NIC 17 µs、板级时基 50 µs。参考配置为 100 kHz（10 µs），
+各域按整数倍/分频得到上述周期，也可用 `--clock-period`/`--clock-phase` 覆盖；
+`--clock-period` 的显式零值被拒绝，零只作为内部默认哨兵。
+
+多域下 `step()` 推进一个 CPU 拍，`run(N)` 推进 N 个 CPU 拍，并执行到该 CPU 边沿为止
+其他域的事件。批量 `run(N)` 与 N 次 `step()` 停在同一模拟时间。截止时刻是最后一个 CPU 边沿
+加上边界探针，探针取 `1 ps` 与 SystemC 时间分辨率中的较大值。`run(N)` 在设置预算前校验这个
+截止时刻是否同时落在 `uint64` 皮秒时间线和 SystemC 原生时间范围内。超范围时在推进前抛出
+`overflow_error`，模拟时间和 CPU 拍数保持调用前的值。运行期间异常退出时清除剩余预算。
+各域时钟保留范围内的翻转，并取消越出时间上限的后续翻转。`power_on()` 和 `reset()` 在修改状态前
+用同一时间上限校验复位保持区间。外部 SystemC 进程调用 `sc_pause()` 时，只推进 delta cycle 也算
+进展，多域运行和复位保持都会继续到原定截止时刻。
+跨域消息在发送后的第二个接收域有效边沿可见。同刻边沿和暂停期间的边沿都不计入同步延迟。
+同刻边沿先全部登记，再执行各域回调。
+绝对时间跨域队列在所需接收边沿不可表示时抛出 `overflow_error`，原有队列内容保持完整。
+确实发生在最后一个可表示时刻的边沿仍可完成消息同步。
+CPU⇄Fabric 使用 `DomainDmaBus` 的有界队列，CPU⇄Fabric⇄DRAM 的 RAM 数据拍使用
+`MemoryDomain`，LR/SC 检查与条件写在同一 DRAM 边沿完成。CPU→Fabric 和 Fabric→DRAM 两段只合并
+同一 master 在同一接收域有效边沿生效的清除。Fabric 先向下游端口提交可见数据请求，再转发清除。
+DRAM 先应用已可见的清除，再执行本边沿的数据拍。PCIe/设备 BAR 与设备 DMA 使用
+`MmioDomain`/`DomainDmaBus` 的 `PcieLink` 在 PCIe 边沿分段转发，队列满时先确认容量再移动消息；
+设备/CPU IRQ 使用 `LevelSync` 两级同步；RAM→Cache 写监听经 CPU 域两沿队列并在依赖响应前应用。
+写监听队列有界：DRAM 域在提交 RAM 写前预留通知容量，失败则后续内存边沿重试；冷启动装载不入队。
+宿主在暂停时直接写 RAM 同样在提交与保留失效前检查时间范围和队列容量。时间超范围时抛出
+`overflow_error`，满队列时抛出 `length_error`，两种情况都保留原有 RAM 和保留集。
+平台时间换算使用 `sc_time::value()` 的整数刻度，先约分再乘并检查溢出，避免长模拟的浮点皮秒漂移或回绕。
+可选 DRAM 的 `tRCD`/`tRP`/`tCAS` 在多域模式下按 **DRAM 域拍**计，单时钟模式仍按系统拍计。
+板级时基为 50 µs，CLINT `mtime` 对应 20 kHz。
+
 ## 可复现实验基线
 
 下表只适用于独立 Core 的**本地理想指令/数据存储，且没有总线等待或中断**。
@@ -55,4 +88,5 @@ SystemC 的 Cache、总线拥塞、页表读取、DMA 和设备响应可能延�
   项目的阶段性进度以实现和测试为准，不能把目标合同写成已交付功能。
 
 回归入口：`tests/run_control_units.sh`、`tests/run_pipeline.sh`、
-SystemC CTest（含 `systemc_platform_muldiv`、`sv32_translation` 和可选 compiler smoke）。
+SystemC CTest（含 `systemc_platform_muldiv`、`sv32_translation`、多域 `multiclock_clock`/
+`memory_domain`/`systemc_platform_multiclock*`/`systemc_machine_multiclock*` 和可选 compiler smoke）。

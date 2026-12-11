@@ -72,6 +72,11 @@ with tempfile.TemporaryDirectory(prefix='systemc-numeric-cli-', dir=temp_dir) as
     for flag in ('--icache-hit-cycles', '--dcache-hit-cycles'):
         code, output = run([*base, flag, '3', '--cycles', '0'])
         expect(f'{flag} rejects 3', code == 1 and 'cache hit must take 1 or 2 cycles' in output, output)
+    for value in ('0', '0ps', '0ns', '0us', '0ms'):
+        code, output = run([*base, '--clock-mode', 'multi', '--clock-period', f'cpu={value}', '--cycles', '0'])
+        expect(f'--clock-period cpu rejects {value}', code == 1 and 'clock period must be positive' in output, output)
+    code, output = run([*base, '--clock-mode', 'multi', '--clock-period', 'cpu=1ns', '--cycles', '1'])
+    expect('--clock-period accepts a positive time', code == 0, output)
 
 if failures:
     print(f'FAIL numeric CLI: {len(failures)} cases failed: {", ".join(failures)}')
